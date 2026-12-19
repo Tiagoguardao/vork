@@ -1380,6 +1380,15 @@ fn visit_engine_batches(
         if !active.is_empty() {
             visit_lamps(scene, &mut active)?;
         }
+        // The medium flight traversal is fixed, unlike the inline flight stages.
+        let mut triangle_jobs: Vec<_> = active.iter().copied()
+            .filter(|&(mode, _)| PathStage::of(mode).medium_leg_unit).collect();
+        if !triangle_jobs.is_empty() {
+            let mut triangles = scene.clone();
+            triangles.native_curves = false;
+            triangles.procedural_hits = false;
+            visit_lamps(&triangles, &mut triangle_jobs)?;
+        }
         // Warm both medium variants wherever setup includes the stage.
         // Photon caustics require a standard camera and straight flight.
         for prune in &crate::slang_forward::STAGE_PRUNES {
@@ -1394,21 +1403,6 @@ fn visit_engine_batches(
             let mut kept = scene.clone();
             (prune.keep)(&mut kept);
             visit_lamps(&kept, &mut pruned)?;
-        }
-        let mut vm_jobs: Vec<_> = active.iter().copied()
-            .filter(|&(mode, _)| {
-                if exhaustive {
-                    crate::slang_forward::is_vm_surface_stage(mode) && !is_boundary_compute_stage(scene, mode)
-                } else {
-                    mode == crate::slang_forward::AUTHORED_SURFACE_STAGE
-                }
-            })
-            .collect();
-        if !vm_jobs.is_empty() {
-            let mut vm = scene.clone();
-            vm.vm_material_stage = true;
-            vm.vm_aux_stages = !0u64;
-            visit_lamps(&vm, &mut vm_jobs)?;
         }
         if active.contains(&(0, false)) {
             if scene.surface_response.no_film() {
@@ -1431,7 +1425,7 @@ fn visit_engine_batches(
             }
             if scene.medium.is_none() {
                 let mut thin_jobs: Vec<_> = active.iter().copied()
-                    .filter(|&(mode, flight)| !flight && matches!(mode, 0 | 9)).collect();
+                    .filter(|&(mode, flight)| !flight && PathStage::of(mode).thin_sheet_connection()).collect();
                 if !thin_jobs.is_empty() {
                     let mut thin = scene.clone();
                     thin.thin_sheet_connection = true;
@@ -1768,7 +1762,7 @@ impl PathCapabilities {
         target.limit_group_row(self.limits.max_compute_workgroups_per_dimension);
         let programs = crate::programs::Programs::default();
         let mut recipes = Vec::new();
-        let jobs = setup_jobs(backend, &[], false)?;
+        let jobs = release_jobs(backend)?;
         if let Some((first, _, _)) = jobs.first() {
             let layout = self.layout(first.textures, first.samplers, capture)?;
             let layout_id = layout.identity();
@@ -1842,9 +1836,68 @@ fn first_picture_job((scene, mode, flight): &WarmJob) -> bool {
         && queues.stages(false).any(|(_, shader, _)| shader == *mode)
 }
 
+// Only fixed engine inputs belong in a donor. Scene programs and resources
+// stay with the render. The private installation test derives the table by
+// comparing actual stage keys against desktop setup and these projections.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum ReleaseFeature { Photons, Sensor, Spatial, Volume, Fields, Direction, Thin, Film, Split, World, Repeated, Dispersion }
+
+fn release_scene(features: &[ReleaseFeature]) -> slang_forward::SlangScene {
+    use ReleaseFeature::*;
+    let mut scene = slang_forward::SlangScene::queued_mesh();
+    scene.setup_catalogue = true;
+    scene.gltf_dielectric_specular = true;
+    if !features.contains(&Film) { scene.surface_response = slang_forward::SurfaceResponse::NoFilm; }
+    scene.path_photons = features.contains(&Photons);
+    scene.path_field_sources = features.contains(&Fields);
+    scene.setup_lit_direction = features.contains(&Direction);
+    scene.thin_sheet_connection = features.contains(&Thin);
+    scene.dispersion_only = features.contains(&Dispersion);
+    scene.split_shadow = features.contains(&Split);
+    if features.contains(&Sensor) {
+        std::sync::Arc::make_mut(scene.camera.as_mut().unwrap()).sensor = true;
+    }
+    if features.iter().any(|f| matches!(f, Spatial | Volume | World | Repeated)) {
+        scene.medium = Some(std::sync::Arc::new(crate::medium::Native {
+            spatial_majorants: features.contains(&Spatial),
+            volume_emitters: features.contains(&Volume),
+            world_only: features.contains(&World),
+            repeated_homogeneous_binding: features.contains(&Repeated),
+            ..Default::default()
+        }));
+    }
+    scene
+}
+
+const RELEASE_STAGES: &[(u32, &[ReleaseFeature])] = {
+    use ReleaseFeature::*;
+    include!("path/release_stages.rs")
+};
+
 #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
-pub(crate) fn common_vulkan_jobs(_r: &Renderer) -> Result<(Vec<WarmJob>, Vec<WarmJob>)> {
-    let batches = setup_jobs(wgpu::Backend::Vulkan, &[], false)?;
+fn release_base_jobs(backend: wgpu::Backend) -> Result<Vec<WarmJob>> {
+    let mut jobs = setup_jobs(backend, &[], false)?;
+    if backend != wgpu::Backend::Vulkan { return Ok(jobs); }
+
+    let outputs = MediumFirstOutputs::VARIANTS.map(|variant| variant as u32);
+    jobs.extend(setup_jobs(backend, &outputs, false)?);
+    Ok(jobs)
+}
+
+#[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
+fn release_jobs(backend: wgpu::Backend) -> Result<Vec<WarmJob>> {
+    let mut jobs = release_base_jobs(backend)?;
+    if backend != wgpu::Backend::Vulkan { return Ok(jobs); }
+    for &(mode, features) in RELEASE_STAGES {
+        jobs.push((std::sync::Arc::new(release_scene(features)), mode, false));
+    }
+    Ok(jobs)
+}
+
+#[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
+pub(crate) fn common_vulkan_jobs(release: bool) -> Result<(Vec<WarmJob>, Vec<WarmJob>)> {
+    let backend = wgpu::Backend::Vulkan;
+    let batches = if release { release_jobs(backend)? } else { setup_jobs(backend, &[], false)? };
     Ok(batches.into_iter().partition(first_picture_job))
 }
 
@@ -2056,12 +2109,16 @@ pub(crate) struct StageQueues {
 }
 
 impl StageQueues {
+    pub(crate) fn tracks_optics(self) -> bool {
+        self.solid || self.camera_boundary
+    }
+
     pub(crate) fn plan_first_outputs(&mut self, needs_medium_outputs: bool,
         triangle_guides: bool, opaque_surfaces: impl FnOnce() -> bool) {
         self.first_outputs = (self.medium && needs_medium_outputs).then(|| {
             if crate::proofs::Group::Coverage.disabled() || self.fields || self.propagation {
                 MediumFirstOutputs::Coverage
-            } else if !self.solid && !self.camera_boundary && opaque_surfaces() {
+            } else if !self.tracks_optics() && opaque_surfaces() {
                 MediumFirstOutputs::Opaque
             } else if triangle_guides {
                 MediumFirstOutputs::TriangleGuides
@@ -2134,15 +2191,6 @@ pub(crate) struct Trace {
     #[cfg(any(target_os="linux",target_os="windows"))]
     blackwell_vulkan: bool,
     boundary_compute: bool,
-    /// Bitmask of path stage programs (`0..64`) whose initial fallback runs as a
-    /// Vulkan compute VM stage and swaps to native RT once background compilation
-    /// finishes (drives `Dispatch::fallback_dispatch` vs `native_dispatch`).
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
-    vm_compute_stages: u64,
-    /// Bitmask of auxiliary path stage programs (`12, 13, 14, 22, 27`) that
-    /// run permanently on 64-wide Vulkan compute via the material bytecode VM.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
-    vm_aux_compute: u64,
     pane_connection: bool,
     thin_sheet_connection: bool,
     shared_lamp_hits: bool,
@@ -2262,7 +2310,7 @@ pub(crate) fn batch_limit(s: &InstalledScene, r: &Renderer, view: &crate::views:
 }
 
 /// The admission bound of `view`'s staged recording in this installation.
-/// Samples batch without shutter time, image producers, media or catchers
+/// Samples batch without shutter time, image producers or catchers
 /// (all fixed by the install), and never beyond the view's samples or one
 /// launch dimension. With progressive photon caustics, batches stay bounded so
 /// multi-sample renders still advance across multiple progressive photon maps.
@@ -2384,7 +2432,11 @@ pub(crate) fn install_trace(
             || queues.lit_receivers
             || queues.walk
             || queues.physical_hair;
-        if options.provisional_shaders
+        // The provisional trace has no authored material callables. A closest-hit
+        // or shadow filter still needs its material even before beauty shading.
+        let needs_authored_filter = scene.closest_filter_programs.iter()
+            .chain(&scene.shadow_filter_programs).any(|&program| program != 0);
+        if options.provisional_shaders && !needs_authored_filter
             && !r.check_only()
             && !r.noop()
             && has_deferrable
@@ -2612,18 +2664,12 @@ struct PathSpecialization {
 }
 
 impl PathSpecialization {
-    /// Whether this install may launch background native/specialized path stage
-    /// builds after the first frame submits on a general fallback.
-    pub(super) fn allow_background_native(&self) -> bool {
-        self.variants.specialize_path_calls(self.retained)
-    }
-
     fn specialize_in_background(&self, scene: &crate::slang_forward::SlangScene, mode: u32) -> bool {
         let surface = cfg!(not(target_os="macos")) && mode == crate::slang_forward::AUTHORED_SURFACE_STAGE && !scene.direct_surface_slots.is_empty();
         let traversal = cfg!(not(target_os="macos"))
             && matches!(mode, slang_forward::CLOSEST_STAGE | slang_forward::SHADOW_STAGE | slang_forward::SHADOW_SHADING_STAGE)
             && scene.stage_active_callables(mode).is_some_and(|s| (1..=8).contains(&s.len()));
-        self.allow_background_native() && (surface || traversal || scene.single_density_stage(mode))
+        self.variants.specialize_path_calls(self.retained) && (surface || traversal || scene.single_density_stage(mode))
     }
 }
 
@@ -2667,14 +2713,12 @@ fn metal_active_code<'a>(scene: &crate::slang_forward::SlangScene, shader_mode: 
     if has_active { code } else { &code[..1] }
 }
 
-/// Compile a specialized or native Vulkan path stage on the background worker
+/// Compile a specialized Vulkan path stage on the background worker
 /// after the first frame submits on `fallback`, cancelling cooperatively if the
-/// foreground render drops before completion. For callable-bank stages
-/// (`!direct && material_table`), pipelines Slang codegen with Vulkan library
-/// creation so driver compiles overlap remaining Slang units.
+/// foreground render drops before completion.
 #[cfg(any(target_os="linux",target_os="windows"))]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn background_vulkan_stage(
+fn background_vulkan_stage(
     r: &Renderer,
     fallback: std::sync::Arc<dyn wgpu::hal::PathTraceExecutable>,
     scene: crate::slang_forward::SlangScene,
@@ -2685,9 +2729,7 @@ pub(super) fn background_vulkan_stage(
     shader_mode: u32,
     flight: bool,
     retained: Option<(Vec<StageCode>, Vec<usize>)>,
-    direct: bool,
     working_set: u64,
-    mask_callables: Option<Vec<bool>>,
 ) -> crate::graph::TraceVariant {
     let target = crate::slang_forward::PathTarget::new(r);
     let device = r.device.clone();
@@ -2701,54 +2743,31 @@ pub(super) fn background_vulkan_stage(
             cancel.check()?;
             permit.use_per_call_admission();
             let retain = retained.as_ref().map(|(code, changed)| (code.as_slice(), changed.as_slice()));
-            let active_callables = (!direct).then(|| scene.stage_active_callables(shader_mode)).flatten();
-            let warmed = std::sync::Mutex::new(Vec::<crate::path_trace::WarmedLibrary>::new());
-            let pipeline_callables = !direct && PathStage::of(shader_mode).material_table;
-            let on_callable = |slot: usize, unit: &StageCode| -> Result<()> {
-                cancel.check()?;
-                let masked_out = mask_callables.as_ref()
-                    .and_then(|mask| mask.get(slot.saturating_sub(1)))
-                    .is_some_and(|&keep| !keep);
-                if !unit.is_unused()
-                    && !masked_out
-                    && active_callables.is_none_or(|active| active.contains(&(slot as u32)))
-                {
-                    let lib = crate::path_trace::Executable::warm_callable_library(
-                        &device, compiler, &layout, unit, shader_mode, (&libraries, key),
-                    )?;
-                    warmed.lock().unwrap().push(lib);
-                }
-                Ok(())
-            };
-            let mut code = scene.path_stage_units_cancellable(
+            let code = scene.path_stage_units_cancellable(
                 &target,
                 &programs,
                 shader_mode,
                 flight,
                 retain,
-                direct,
-                pipeline_callables.then_some(&on_callable as &(dyn Fn(usize, &StageCode) -> Result<()> + Sync)),
                 &cancel,
             )?;
             cancel.check()?;
-            if let Some(mask) = &mask_callables {
-                for (i, &keep) in mask.iter().enumerate() {
-                    if !keep && let Some(slot) = code.get_mut(i + 1) {
-                        *slot = StageCode::unused();
-                    }
-                }
-            }
-            let has_active = code[1..].iter().enumerate().any(|(slot, unit)| {
-                !unit.is_unused() && active_callables.is_none_or(|active| active.contains(&((slot + 1) as u32)))
-            });
+            let has_active = code[1..].iter().any(|unit| !unit.is_unused());
             let linked = if code[0].builtin_compute || !has_active { &code[..1] } else { &code[..] };
             let executable = crate::path_trace::Executable::new_cancellable(
-                &device, compiler, layout, linked, shader_mode, (&libraries, key), active_callables, &cancel,
+                &device, compiler, layout, linked, shader_mode, (&libraries, key), None, &cancel,
             )?;
-            drop(warmed);
             Ok(executable as std::sync::Arc<dyn wgpu::hal::PathTraceExecutable>)
         },
     )
+}
+
+// A bounded-only miss exits before evaluation. With world fog every ray still
+// needs a sample, even when the candidate mask is empty. If all domains share
+// one evaluator, the direct caller needs no density dispatch at all.
+fn use_direct_density(adapter: &wgpu::AdapterInfo, scene: &slang_forward::SlangScene, mode: u32) -> bool {
+    requires_direct_density(adapter, mode)
+        || (scene.single_density_evaluator(mode) && scene.medium.as_ref().is_some_and(|m| m.has_world))
 }
 
 #[cfg(any(target_os="linux",target_os="windows"))]
@@ -2762,7 +2781,7 @@ fn vulkan_link_units<'a>(
     // dispatcher for these stages before the first submission.
     // A uniform world has neither finite boundaries nor a varying majorant.
     // Keep the setup caller for it, including on the installed-only probe.
-    let code = if requires_direct_density(adapter, shader_mode)
+    let code = if use_direct_density(adapter, scene, shader_mode)
         && let Some(medium) = scene.medium.as_ref().filter(|m| needs_density_dispatch(m))
     {
         let mut direct = scene.direct_density_units(target, programs, shader_mode,
@@ -2855,9 +2874,7 @@ fn vulkan_stage(
         shader_mode,
         flight,
         retain,
-        true,
         direct_working_set(code[0].bytes.len(), direct_bytes),
-        None,
     );
     Ok((specialized, *limit))
 }
@@ -3008,7 +3025,7 @@ fn can_generalize_surface(scene: &crate::slang_forward::SlangScene, shader_mode:
         || (shader_mode == slang_forward::SURFACE_STAGE && scene.no_local_surface_sources))
 }
 
-#[cfg(any(target_os="linux",target_os="windows"))]
+#[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
 fn general_surface_scene(
     scene: &crate::slang_forward::SlangScene,
     shader_mode: u32,
@@ -3335,7 +3352,7 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
             {
                 // Stages that can execute with zero callables warm their linked
                 // 1-library executable at setup so first picture needs no link.
-                let link = mode != slang_forward::AUTHORED_SURFACE_STAGE || scene.vm_material_stage;
+                let link = mode != slang_forward::AUTHORED_SURFACE_STAGE;
                 crate::path_trace::Executable::warm_stage(&r.device,&r.compiler,layout.clone(),&code,&r.path_libraries,key,mode,link)
                     .with_context(|| format!("warm path stage {mode}"))?;
             }
@@ -3378,77 +3395,11 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
     let surface_index = remaining.iter().position(|stage| stage.0 == slang_forward::SURFACE_STAGE).expect("surface engine");
     let surface = remaining.remove(surface_index);
     let surface_mode = surface.0;
-    // When `vm_material_stage` is active, `AUTHORED_SURFACE_STAGE` (58) and any
-    // auxiliary stage (`12, 13, 14, 22, 27`) that actually reaches at least one
-    // authored callable run on the pre-built bytecode VM with zero callables.
-    // Auxiliary stages with zero active callables keep the tiny 0-callable path,
-    // and any remaining RT stage (e.g. alpha-cutout `CLOSEST_STAGE`) compiles
-    // only the callable subset it actually reaches.
-    let vm_scene_owned;
-    let scene = if scene.vm_material_stage {
-        // When every native callable and raygen unit for AUTHORED_SURFACE_STAGE
-        // is already warm in the persistent disk cache (e.g. warm CLI re-render
-        // or kept session re-opening a previously compiled scene), install the
-        // cached native pipelines directly instead of paying VM render cost on
-        // frame 0. Any unseen scene or edited material misses the cache in <1ms
-        // and starts immediately on the pre-built VM with zero GPU compiles.
-        let native_cached = remaining.iter().find(|&&(mode, _, _)| mode == slang_forward::AUTHORED_SURFACE_STAGE)
-            .is_some_and(|&(_, shader_mode, flight)| {
-                let active_slots = active_stage_slots(scene, programs, queues, inline_first_guides, shader_mode);
-                let mut native = scene.clone();
-                native.vm_material_stage = false;
-                native.vm_aux_stages = 0;
-                native.vm_native_slots = Some(active_slots);
-                let target = slang_forward::PathTarget::new(r);
-                native.installed_stage_units(&target, programs, shader_mode, flight).is_ok()
-            });
-        if native_cached {
-            let mut owned = scene.clone();
-            owned.vm_material_stage = false;
-            owned.vm_aux_stages = 0;
-            owned.vm_native_slots = None;
-            vm_scene_owned = owned;
-            &vm_scene_owned
-        } else {
-            let mut aux_slots = std::collections::BTreeSet::<usize>::new();
-            let mut vm_aux_stages = 0u64;
-            for &(mode, shader_mode, _) in &remaining {
-                if !PathStage::of(shader_mode).material_table
-                    || is_boundary_compute_stage(scene, mode)
-                    || (slang_forward::is_vm_surface_stage(shader_mode) && mode == slang_forward::AUTHORED_SURFACE_STAGE)
-                {
-                    continue;
-                }
-                let active = active_stage_slots(scene, programs, queues, inline_first_guides, shader_mode);
-                if slang_forward::is_vm_surface_stage(shader_mode) {
-                    if active.is_empty() {
-                        continue;
-                    }
-                    // Only route an auxiliary stage to the VM when it reaches enough
-                    // authored callables to amortize the VM compute stage; 1-4 small
-                    // shadow/glass/emitter callables compile faster and run native.
-                    if active.len() > 4 {
-                        vm_aux_stages |= 1u64 << shader_mode;
-                        continue;
-                    }
-                }
-                aux_slots.extend(active);
-            }
-            let mut owned = scene.clone();
-            owned.vm_aux_stages = vm_aux_stages;
-            owned.vm_native_slots = Some(aux_slots.into_iter().collect());
-            vm_scene_owned = owned;
-            &vm_scene_owned
-        }
-    } else {
-        scene
-    };
     let stage_code = |(mode, shader_mode, flight), surface: Option<&[StageCode]>| {
         if trace_open { diagnostic!("queued stage {mode}"); }
         // A volume source stage appends its own density callables to the surface bank.
         let stage = PathStage::of(mode);
         let reuse = surface.filter(|_| (stage.surface_bank || mode == slang_forward::AUTHORED_SURFACE_STAGE)
-            && !scene.vm_uses_stage(shader_mode)
             && !is_boundary_compute_stage(scene, mode)
             && !(stage.volume_sources && scene.medium.as_ref().is_some_and(|m| m.volume_emitters)))
             .map(|code| (code, &[0usize][..]));
@@ -3483,49 +3434,17 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
         Ok::<_, anyhow::Error>(code)
     };
     let install_stage = |mode, shader_mode, code: &[StageCode]| -> Result<_> {
-        let vm_stage = scene.vm_uses_stage(shader_mode)
-            && !is_boundary_compute_stage(scene, mode);
-        let specialize = !vm_stage && policy.specialize_in_background(scene, shader_mode);
-        let bg_swap = if vm_stage && programs.callable_count() > 0 && policy.allow_background_native() {
-            let mask = stage_callable_mask_for_scene(scene, programs, queues, inline_first_guides, shader_mode);
-            let active_slots = filter_active_stage_slots(scene, shader_mode, &mask);
-            (!active_slots.is_empty()).then(|| {
-                let mut native_scene = scene.clone();
-                native_scene.vm_material_stage = false;
-                native_scene.vm_aux_stages = 0;
-                native_scene.vm_native_slots = Some(active_slots);
-                (native_scene, mask)
-            })
-        } else {
-            None
-        };
+        let specialize = policy.specialize_in_background(scene, shader_mode);
         #[cfg(target_os="macos")]
         {
             let active = metal_active_code(scene, shader_mode, code);
             let fallback = metal::pipeline(r,&layout,scene,shader_mode,active,material_capacity, specialize)?;
-            if let Some((native_scene, mask)) = bg_swap {
-                let swapped = metal::background_metal_stage(
-                    r, fallback.current(true).clone(), native_scene, programs.callable_bank(),
-                    layout.clone(), mode, shader_mode, PathStage::of(mode).flight.uses(queues.propagation),
-                    material_capacity, false, Some(mask),
-                );
-                return Ok((swapped, u32::MAX));
-            }
             Ok((fallback, u32::MAX))
         }
         #[cfg(not(target_os="macos"))]
         {
             let flight = PathStage::of(mode).flight.uses(queues.propagation);
-            let (fallback, limit) = vulkan_stage(r, scene, programs, &layout, key, mode, shader_mode, code, flight, specialize)?;
-            if let Some((native_scene, mask)) = bg_swap {
-                let swapped = background_vulkan_stage(
-                    r, fallback.current(true).clone(), native_scene, programs.callable_bank(),
-                    layout.clone(), key, mode, shader_mode, flight, None, false,
-                    vork_limits::compiler::PATH_DRIVER_WORKING_SET, Some(mask),
-                );
-                return Ok((swapped, limit));
-            }
-            Ok((fallback, limit))
+            vulkan_stage(r, scene, programs, &layout, key, mode, shader_mode, code, flight, specialize)
         }
     };
     let propagation_slot = programs.callable_count()+if queues.medium {scene.medium.as_ref().map_or(0,|m|m.point_entries.len() as u32)} else {0};
@@ -3534,11 +3453,7 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
     // material-table stages in parallel so each stage reuses its callable units.
     let uses_surface_bank = |mode: u32, shader_mode: u32| -> bool {
         let stage = PathStage::of(mode);
-        let vm_aux_empty = scene.vm_material_stage && scene.vm_native_slots.as_ref().is_some_and(|s| s.is_empty());
-        let is_vm = scene.vm_uses_stage(shader_mode);
         programs.callable_count() > 0
-            && !vm_aux_empty
-            && !is_vm
             && (mode == slang_forward::AUTHORED_SURFACE_STAGE
                 || (PathStage::of(shader_mode).material_table && stage.surface_bank
                     && !(stage.volume_sources && scene.medium.as_ref().is_some_and(|m| m.volume_emitters))
@@ -3549,7 +3464,13 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
     };
     let bank_seed = remaining.iter().copied()
         .find(|&(mode, shader_mode, _)| uses_surface_bank(mode, shader_mode));
-    let density_integrator_first = nvidia_density_integrator_first(&r.adapter_info)
+    // Compile the shared direct evaluator alongside the other stages. The
+    // link-order constraint below applies to the general callable integrator.
+    let parallel_density = scene.single_density_stage(slang_forward::MEDIUM_INTEGRATION_STAGE)
+        && scene.medium.as_ref().is_some_and(|m| m.has_world)
+        && use_direct_density(&r.adapter_info, scene, slang_forward::MEDIUM_INTEGRATION_STAGE);
+    let density_integrator_first = !parallel_density
+        && nvidia_density_integrator_first(&r.adapter_info)
         && scene.medium.as_ref().is_some_and(|medium| !medium.point_entries.is_empty());
     let workers = crate::programs::preparation_workers();
 
@@ -3562,7 +3483,6 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
             let mut active = std::collections::BTreeSet::new();
             for &(mode, shader_mode, _) in &remaining {
                 if !PathStage::of(shader_mode).material_table
-                    || scene.vm_uses_stage(shader_mode)
                     || is_boundary_compute_stage(scene, mode)
                 {
                     continue;
@@ -3612,7 +3532,7 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
                 let _warning_scope = warning_collector.as_ref().map(|c| c.enter());
                 crate::warnings::Notices::defer(|| -> Result<_> {
                     let surface_code = stage_code(surface, None)?;
-                    // Keep Vulkan compute dispatch enabled for the remaining compute/VM
+                    // Keep Vulkan compute dispatch enabled for the remaining compute
                     // stages even when SURFACE_STAGE itself routes through raygen (e.g.
                     // NVIDIA Blackwell Vulkan).
                     let builtin_compute = slang_forward::PathTarget::supports_builtin_compute(r)
@@ -3712,28 +3632,7 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
     // consumes a scatter bounce. Other transport routes keep the full budget.
     let opaque_triangle_paths = scene.opaque_transport_surfaces && !queues.solid
         && !queues.propagation && !queues.walk && !queues.lit_receivers;
-    let mut vm_compute_stages = 0u64;
-    let mut vm_aux_compute = 0u64;
-    if scene.vm_material_stage && (builtin_compute || cfg!(target_os = "macos")) {
-        for &(mode, ref stage) in &stages {
-            let shader_mode = if mode == stages::FIRST_OUTPUTS_STAGE {
-                queues.first_outputs.map_or(mode, |v| v as u32)
-            } else {
-                mode
-            };
-            if scene.vm_uses_stage(shader_mode)
-                && !is_boundary_compute_stage(scene, mode)
-            {
-                let bit = 1u64 << PathStage::of(mode).program();
-                if stage.uses_fallback(false) {
-                    vm_compute_stages |= bit;
-                } else if builtin_compute {
-                    vm_aux_compute |= bit;
-                }
-            }
-        }
-    }
-    Ok(Some(Trace {interiors: false, builtin_compute, #[cfg(any(target_os="linux",target_os="windows"))] blackwell_vulkan: slang_forward::nvidia_blackwell_vulkan(&r.adapter_info), boundary_compute: builtin_compute && scene.boundary_compute, vm_compute_stages, vm_aux_compute, pane_connection: scene.pane_connection, thin_sheet_connection: scene.thin_sheet_connection, shared_lamp_hits: scene.shared_lamp_hits, opaque_triangle_paths,#[cfg(target_os="macos")] metal_launch,segment_light_terms,writes_aovs: programs.writes_aovs(),camera_environment_slot,propagation_slot,medium_leg_slot,procedural_hits:scene.procedural_hits,queues,lit_lobes:programs.lit_receiver_lobes(),lit_receiver_words:LitReceiver::words(programs.has_lit_direction()),reflecting_lit:programs.has_reflecting_lit(),bank,max_invocations,executable,stages,globals,material,hits}))
+    Ok(Some(Trace {interiors: false, builtin_compute, #[cfg(any(target_os="linux",target_os="windows"))] blackwell_vulkan: slang_forward::nvidia_blackwell_vulkan(&r.adapter_info), boundary_compute: builtin_compute && scene.boundary_compute, pane_connection: scene.pane_connection, thin_sheet_connection: scene.thin_sheet_connection, shared_lamp_hits: scene.shared_lamp_hits, opaque_triangle_paths,#[cfg(target_os="macos")] metal_launch,segment_light_terms,writes_aovs: programs.writes_aovs(),camera_environment_slot,propagation_slot,medium_leg_slot,procedural_hits:scene.procedural_hits,queues,lit_lobes:programs.lit_receiver_lobes(),lit_receiver_words:LitReceiver::words(programs.has_lit_direction()),reflecting_lit:programs.has_reflecting_lit(),bank,max_invocations,executable,stages,globals,material,hits}))
 }
 
 #[cfg(any(target_os="linux",target_os="windows"))]
@@ -3762,40 +3661,16 @@ fn vulkan_compute_dispatch_back(builtin_compute: bool, boundary_compute: bool, b
 
 impl Trace {
     /// Indirect compute dispatch back-offset (from `round_words`) for Vulkan
-    /// compute path stages, and whether the compute dispatch applies only to
-    /// the fallback variant (for VM-compute -> native-RT background swaps).
+    /// compute path stages.
     #[cfg(any(target_os="linux",target_os="windows"))]
-    fn compute_dispatch_back(&self, mode: u32, flight: bool) -> Option<(u32, bool)> {
-        if let Some(back) = vulkan_compute_dispatch_back(
+    fn compute_dispatch_back(&self, mode: u32, flight: bool) -> Option<u32> {
+        vulkan_compute_dispatch_back(
             self.builtin_compute,
             self.boundary_compute,
             self.blackwell_vulkan,
             mode,
             flight,
-        ) {
-            return Some((back, false));
-        }
-        if !self.builtin_compute {
-            return None;
-        }
-        let program = PathStage::of(mode).program();
-        let vm_back = |mode| match mode {
-            slang_forward::AUTHORED_SURFACE_STAGE => layout::COMPUTE_AUTHORED_BACK,
-            layout::MARKER_WALK_EXIT_AUTHORED => layout::COMPUTE_WALK_EXIT_AUTHORED_BACK,
-            slang_forward::SHADOW_SHADING_STAGE => layout::COMPUTE_SHADOW_SHADE_BACK,
-            layout::MARKER_CAMERA_BOUNDARY => layout::COMPUTE_CAMERA_BOUNDARY_BACK,
-            14 => layout::COMPUTE_BOUNDARY_BACK,
-            22 => layout::COMPUTE_SAMPLED_SOURCE_BACK,
-            27 => layout::COMPUTE_OPAQUE_ENDPOINT_BACK,
-            _ => unreachable!("missing compute grid slot for VM path stage {mode}"),
-        };
-        if (self.vm_aux_compute & (1u64 << program)) != 0 {
-            return Some((vm_back(mode), false));
-        }
-        if (self.vm_compute_stages & (1u64 << program)) != 0 {
-            return Some((vm_back(mode), true));
-        }
-        None
+        )
     }
 
     fn validate_interface_record(&self) -> Result<()> {
@@ -3807,23 +3682,6 @@ impl Trace {
             "lamp replay and boundary queues both claim the path interface record");
         Ok(())
     }
-}
-
-/// Keep every VM-backed stage bit clear until the entire VM generation is ready,
-/// so VM -> native swaps install atomically across all stages.
-pub(crate) fn atomic_vm_ready_mask(raw_ready: u64, vm_mask: u64) -> u64 {
-    if vm_mask != 0 && (raw_ready & vm_mask) != vm_mask {
-        raw_ready & !vm_mask
-    } else {
-        raw_ready
-    }
-}
-
-/// Update non-VM semantically interchangeable path stage readiness between
-/// sample batches of a single request while pinning VM/native bits to the
-/// generation the request started with.
-pub(crate) fn pin_vm_generation(pinned: u64, next: u64, vm_mask: u64) -> u64 {
-    (next & !vm_mask) | (pinned & vm_mask)
 }
 
 pub(crate) struct Pipeline {
@@ -3839,15 +3697,9 @@ impl Pipeline {
         self.trace.bank.is_some()
     }
 
-    pub(crate) fn vm_stage_mask(&self) -> u64 {
-        self.trace.vm_compute_stages
-    }
-
     /// Snapshot which path stage programs (`0..64`) have their specialized
     /// executable ready. Stages whose bit is clear keep their fallback for the
     /// whole frame or sample batch so swaps never split a tile or wavefront.
-    /// VM-backed stages (`vm_compute_stages`) swap atomically as one complete
-    /// generation rather than per-stage.
     pub(crate) fn ready_stage_mask(&self) -> u64 {
         let mut mask = !0u64;
         if !self.trace.executable.ready() {
@@ -3858,14 +3710,13 @@ impl Pipeline {
                 mask &= !(1u64 << (mode % 64));
             }
         }
-        atomic_vm_ready_mask(mask, self.trace.vm_compute_stages)
+        mask
     }
 
     #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
     pub(crate) fn replace_surface(&self, r: &Renderer, old: &std::sync::Arc<vork_slang::Program>,
         new: std::sync::Arc<vork_slang::Program>) -> Result<Option<SourceUpdate>> {
         let trace = &self.trace;
-        if trace.vm_compute_stages != 0 { return Ok(None); }
         let Some(bank) = &trace.bank else { return Ok(None) };
         let mut programs = bank.programs.clone();
         let Some(slots) = programs.replace_surface(old, new) else { return Ok(None) };
@@ -4362,7 +4213,7 @@ pub(crate) fn record(
         ],
         authored_flight: [s.propagation_base,retained.trace.propagation_slot,0,retained.trace.medium_leg_slot],
         receiver: [0; 4],
-        vm_materials: [s.vm_table_base, u32::from(!retained.trace.writes_aovs), 0, 0],
+        material_aovs: [0, u32::from(!retained.trace.writes_aovs), 0, 0],
         #[cfg(target_os="macos")]
         metal_dispatch: [0;4],
         interiors: [s.staged_interior_row(), 0, 0, 0],
@@ -4523,7 +4374,7 @@ pub(crate) fn record(
     );
     params.sampling[2] |= u32::from(first_outputs) * layout::FIRST_OUTPUTS;
     // No boundary producer can create optical state in an install without solids.
-    let tracks_optics = trace.queues.solid || trace.queues.camera_boundary;
+    let tracks_optics = trace.queues.tracks_optics();
     let walk_records = trace.queues.walk || trace.queues.thickness;
     let sampled_sources = trace.queues.deferred_mesh_sources;
     params.sampling[2] |= u32::from(tracks_optics) * layout::TRACK_OPTICS
@@ -4728,8 +4579,9 @@ pub(crate) fn record(
         let cap_bound = r.test_path_launches.as_ref().map_or(cap_bound, |test| {
             cap_bound.min(test.lock().unwrap().max_rays.max(1))
         });
-        // Media tracking is bandwidth limited beyond a 96 MiB live pool.
-        let pool_limit = if medium { 24u64 << 20 } else { u64::MAX };
+        // The working set already charges medium state per slot. Preserve the
+        // historical limit for medium photon maps whose density depends on admission.
+        let pool_limit = if medium && photon_caustics { 24u64 << 20 } else { u64::MAX };
         let admit = |set: &pool::StateLayout, film, target: u32| {
             let slots = admit_path_slots(cap_bound, set,
                 plan_budget.saturating_sub(film).min(pool_limit), blocker_words, storage,
@@ -5183,7 +5035,7 @@ pub(crate) fn record(
         let mut dispatch = crate::graph::Dispatch::path_trace(exe.clone(), groups[0].clone(),
             material.clone(), hits.clone(), u32::try_from(stage_index * stride).expect("uniform offset"), dims);
         #[cfg(any(target_os="linux",target_os="windows"))]
-        if let Some((back, fallback_only)) = trace.compute_dispatch_back(mode, stage.flight.uses(trace.queues.propagation)) {
+        if let Some(back) = trace.compute_dispatch_back(mode, stage.flight.uses(trace.queues.propagation)) {
             use ash::vk::Handle;
             let buffer = unsafe { state.as_hal::<wgpu::hal::api::Vulkan>() }.unwrap();
             let handle = buffer.raw_buffer().as_raw();
@@ -5191,11 +5043,7 @@ pub(crate) fn record(
             let offset = header + ((round as u64 * phases + phase) * round_words + word) * 4;
             let packed = [handle as u32, (handle >> 32) as u32,
                 u32::try_from(offset).expect("path state binding limit")];
-            if fallback_only && exe.deferred() {
-                dispatch.fallback_dispatch = Some(packed);
-            } else {
-                dispatch.native_dispatch = Some(packed);
-            }
+            dispatch.native_dispatch = Some(packed);
         }
         #[cfg(target_os="macos")]
         if stage.queue_word().is_some() || stage.launch == Launch::StreamRefill {
@@ -5343,7 +5191,6 @@ mod tests {
                 assert!(caller.builtin_compute, "SURFACE_STAGE stays on fixed compute");
                 assert_eq!(surface.len(), 1, "SURFACE_STAGE has zero callables");
                 surface_keys.push(caller.bytes.clone());
-                assert!(!scene.vm_material_stage, "authored materials install native callables");
                 let native_authored = scene.path_stage_key_units(&target, &programs, AUTHORED_SURFACE_STAGE, false)?;
                 let native_caller = native_authored[0].as_ref().expect("native AuthoredSurface stage");
                 assert!(!native_caller.builtin_compute);
@@ -5768,6 +5615,7 @@ mod tests {
         // The sensor caller exceeds the static site screen for V710 raygen qualification.
         target.check_spirv_shape = false;
         for mode in [MEDIUM_INTEGRATION_STAGE, MEDIUM_CONNECTION_STAGE] {
+            std::sync::Arc::make_mut(scene.medium.as_mut().unwrap()).has_world = false;
             let units = scene.path_stage_units(&target, &programs, mode, false, None, false)?;
             let installed = scene.installed_stage_units(&target, &programs, mode, false)?;
             assert!(!units[1].is_unused());
@@ -5783,7 +5631,19 @@ mod tests {
             let warm = super::vulkan_link_units(&r.adapter_info, &target, &scene, &programs, mode, false, &installed, true)?;
             assert!(callable.iter().map(|u| u.digest).eq(warm.iter().map(|u| u.digest)));
 
+            std::sync::Arc::make_mut(scene.medium.as_mut().unwrap()).has_world = true;
+            // Constant coefficients use the prepared caller even with a world.
+            std::sync::Arc::make_mut(scene.medium.as_mut().unwrap()).homogeneous = true;
+            for installed_only in [false, true] {
+                let linked = super::vulkan_link_units(&r.adapter_info, &target, &scene, &programs, mode, false, &units, installed_only)?;
+                assert!(linked.iter().map(|u| u.digest).eq(callable.iter().map(|u| u.digest)));
+            }
             r.adapter_info.driver_info = "595.91.07".into();
+            assert!(super::use_direct_density(&r.adapter_info, &scene, mode));
+            r.adapter_info.driver_info = "620.70.06".into();
+            // A shared varying evaluator can bypass dispatch even on a driver
+            // that supports the callable version.
+            std::sync::Arc::make_mut(scene.medium.as_mut().unwrap()).homogeneous = false;
             let direct = super::vulkan_link_units(&r.adapter_info, &target, &scene, &programs, mode, false, &units, false)?;
             assert_ne!(direct[0].digest, callable[0].digest);
             assert_eq!(super::specialization_bytes(&scene, &programs, mode, &direct), 0);
@@ -5795,6 +5655,11 @@ mod tests {
             }
             let warm = super::vulkan_link_units(&r.adapter_info, &target, &scene, &programs, mode, false, &installed, true)?;
             assert!(direct.iter().map(|u| u.digest).eq(warm.iter().map(|u| u.digest)));
+
+            std::sync::Arc::make_mut(scene.medium.as_mut().unwrap()).has_world = false;
+            r.adapter_info.driver_info = "595.91.07".into();
+            let required = super::vulkan_link_units(&r.adapter_info, &target, &scene, &programs, mode, false, &installed, true)?;
+            assert!(direct.iter().map(|u| u.digest).eq(required.iter().map(|u| u.digest)));
         }
         Ok(())
     }
@@ -6184,6 +6049,143 @@ mod tests {
         Ok(installed)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn release_seed_covers_emitting_volumes_with_each_first_output_walker() -> anyhow::Result<()> {
+        let store = tempfile::tempdir()?;
+        let target = crate::slang_forward::PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store.path().into()));
+        let empty = crate::programs::Programs::default();
+        let mut keys = std::collections::HashSet::new();
+        for (scene, mode, flight) in super::release_jobs(wgpu::Backend::Vulkan)? {
+            keys.extend(scene.path_stage_engine_key(&target, &empty, mode, flight)?);
+        }
+        for (spatial_majorants, volume_emitters) in [(false, false), (false, true), (true, true)] {
+            let mut scene = crate::slang_forward::SlangScene::queued_mesh();
+            scene.medium = Some(std::sync::Arc::new(crate::medium::Native {
+                volume_emitters, spatial_majorants, ..Default::default()
+            }));
+            scene.path_field_sources = volume_emitters;
+            scene.surface_response = crate::slang_forward::SurfaceResponse::NoFilm;
+            let scene = super::general_surface_scene(&scene, crate::slang_forward::SURFACE_STAGE, true);
+            for variant in super::MediumFirstOutputs::VARIANTS {
+                let queues = super::StageQueues {
+                    medium: true, volume_emitters, opaque_endpoints: true,
+                    first_outputs: Some(variant), ..Default::default()
+                };
+                for (_, mode, flight) in queues.stages(true) {
+                    if let Some(key) = scene.path_stage_engine_key(&target, &empty, mode, flight)? {
+                        assert!(keys.contains(&key), "missing volume engine for stage {mode}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(vork_private_tests, target_os = "linux"))]
+    #[test]
+    fn release_seed_covers_installed_path_engines() -> anyhow::Result<()> {
+        use std::collections::BTreeSet;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let manifest: serde_json::Value = serde_json::from_str(include_str!("../../../../scripts/release-shader-scenes.json"))?;
+        let scenes = ["public", "private"].into_iter()
+            .flat_map(|group| manifest[group].as_array().unwrap()).map(|name| name.as_str().unwrap())
+            .chain(include_str!("../../../../dist/example-payload.txt").lines()
+                .filter(|p| p.ends_with(".json") && !p.ends_with(".profile.json")))
+            .chain(["examples/toon.json", "scenes/agent-bench/courier/shot.json"]).map(|name| root.join(name));
+        let generated = tempfile::tempdir()?;
+        let status = std::process::Command::new("python3")
+            .arg(root.join("bench/cold-corpus/release-scenes.py")).arg(generated.path()).status()?;
+        anyhow::ensure!(status.success(), "could not generate release scenes");
+        let paths: Vec<std::path::PathBuf> = serde_json::from_reader(std::fs::File::open(generated.path().join("paths.json"))?)?;
+        let mut renderer = pollster::block_on(crate::Renderer::create(
+            crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false }),
+        ))?;
+        renderer.adapter_info.backend = wgpu::Backend::Vulkan;
+        let settings = vork_scene::Profile::load("std/path")?.resolve(&Default::default())?;
+        let store = tempfile::tempdir()?;
+        let target = crate::slang_forward::PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store.path().into()));
+        let empty = crate::programs::Programs::default();
+        let mut keys = BTreeSet::new();
+        for (scene, mode, flight) in super::release_base_jobs(wgpu::Backend::Vulkan)? {
+            keys.extend(scene.path_stage_engine_key(&target, &empty, mode, flight)?);
+        }
+        use super::ReleaseFeature::*;
+        let mut rows = BTreeSet::new();
+        for path in scenes.chain(paths).collect::<BTreeSet<_>>() {
+            let name = path.display();
+            let mut scene = crate::load_scene_document(&path)?;
+            if scene.is_canvas() { continue; }
+            scene.render.settings = settings.clone();
+            scene.render.resolution = [64, 64];
+            super::INSTALLED_STAGES.set(Some(Vec::new()));
+            let result = renderer.install(scene, path.parent().unwrap());
+            let installed = super::INSTALLED_STAGES.take().unwrap();
+            result.map_err(|e| e.context(format!("install {name}")))?;
+            for (mut scene, programs, queues) in installed {
+                // Vulkan falls back to the general lamp and Fresnel engines
+                // when the exact specialization has not been warmed.
+                scene.shared_lamp_hits = false;
+                scene = super::general_surface_scene(&scene, crate::slang_forward::SURFACE_STAGE, true);
+                // Emission proposals are independent of the optical thickness
+                // that selects spatial tracking. Exercise both layouts.
+                let thin = scene.medium.as_ref().filter(|m| m.volume_emitters && m.spatial_majorants).map(|_| {
+                    let mut thin = scene.clone();
+                    std::sync::Arc::make_mut(thin.medium.as_mut().unwrap()).spatial_majorants = false;
+                    thin
+                });
+                for scene in std::iter::once(scene).chain(thin) {
+                    for (_, mode, flight) in queues.stages(scene.medium.is_some()) {
+                        if let Some(key) = scene.path_stage_engine_key(&target, &programs, mode, flight)?
+                            && !keys.contains(&key) {
+                            anyhow::ensure!(!flight, "{name}: unexpected flight stage {mode}");
+                            let mut features = Vec::new();
+                            if scene.path_photons { features.push(Photons); }
+                            if scene.camera.as_ref().is_some_and(|c| c.sensor) { features.push(Sensor); }
+                            if let Some(m) = &scene.medium {
+                                if m.spatial_majorants { features.push(Spatial); }
+                                if m.volume_emitters { features.push(Volume); }
+                                if m.world_only { features.push(World); }
+                                if m.repeated_homogeneous_binding { features.push(Repeated); }
+                            }
+                            if scene.path_field_sources { features.push(Fields); }
+                            if programs.has_lit_direction() { features.push(Direction); }
+                            if scene.thin_sheet_connection { features.push(Thin); }
+                            if !scene.surface_response.no_film() || programs.has_reflecting_lit() { features.push(Film); }
+                            if scene.split_shadow { features.push(Split); }
+                            if scene.dispersion_only { features.push(Dispersion); }
+                            let matches = |flags: &[_]| -> anyhow::Result<bool> {
+                                Ok(super::release_scene(flags).path_stage_engine_key(&target, &empty, mode, false)?.as_ref() == Some(&key))
+                            };
+                            anyhow::ensure!(matches(&features)?, "{name}: cannot project stage {mode} {features:?}");
+                            // Drop inputs that do not affect this stage's compiler key.
+                            for i in (0..features.len()).rev() {
+                                let f = features.remove(i);
+                                if !matches(&features)? { features.insert(i, f); }
+                            }
+                            keys.insert(key);
+                            rows.insert((mode, features));
+                        }
+                    }
+                }
+            }
+        }
+        let mut table = String::from("// Generated by release_seed_covers_installed_path_engines.\n&[\n");
+        for (mode, features) in rows {
+            table.push_str(&format!("    ({mode}, &{features:?}),\n"));
+        }
+        table.push_str("]\n");
+        if let Some(output) = std::env::var_os("VORK_TEST_RELEASE_STAGES_DUMP") {
+            std::fs::write(output, &table)?;
+        }
+        let mut warmed = BTreeSet::new();
+        for (scene, mode, flight) in super::release_jobs(wgpu::Backend::Vulkan)? {
+            warmed.extend(scene.path_stage_engine_key(&target, &empty, mode, flight)?);
+        }
+        anyhow::ensure!(keys.is_subset(&warmed), "missing installed engines, regenerate release_stages.rs with VORK_TEST_RELEASE_STAGES_DUMP:\n{table}");
+        Ok(())
+    }
+
     /// Every fixed path engine a representative scene installs must be one
     /// that exhaustive setup prepares, compared by the engine's cache inputs:
     /// stage, compiler arguments, modules and transforms. A specialization
@@ -6455,7 +6457,6 @@ mod tests {
                 scene.native_triangle_shadow,
                 scene.split_shadow,
                 scene.surface_calls,
-                scene.vm_material_stage,
                 super::metal_coverage_required(&scene, mode),
                 mode == crate::slang_forward::MEDIUM_LIGHT_SOURCES_STAGE && scene.path_field_sources,
             );
@@ -7101,29 +7102,6 @@ mod tests {
         assert!(authored[0].bytes.len() * 3 < surface[0].bytes.len(),
             "AUTHORED_SURFACE_STAGE ({} bytes) should be much smaller than SURFACE_STAGE ({} bytes)",
             authored[0].bytes.len(), surface[0].bytes.len());
-        Ok(())
-    }
-
-    #[cfg(any(target_os="linux",target_os="windows"))]
-    #[test]
-    fn vulkan_vm_compute_engines_derive_candidate_object_rays() -> anyhow::Result<()> {
-        // NVIDIA 595.112 on RTX PRO 6000 Blackwell segfaults building the VM
-        // camera boundary engine when its candidate decoders read
-        // the object-ray intrinsics, which stopped `vork setup --all`.
-        use crate::slang_forward::PathTarget;
-        let store = tempfile::tempdir()?;
-        let target = PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store.path().into()));
-        let programs = crate::programs::Programs::default();
-        let mut traced = std::collections::BTreeSet::new();
-        for (scene, mode, flight) in super::setup_jobs(wgpu::Backend::Vulkan, &[], true)? {
-            if !scene.vm_uses_stage(mode) { continue; }
-            let units = scene.path_stage_units(&target, &programs, mode, flight, None, false)?;
-            assert!(units[0].builtin_compute, "VM stage {mode} is not a compute engine");
-            vork_slang::spirv::check_derived_object_rays(&units[0].bytes)
-                .map_err(|error| anyhow::anyhow!("VM stage {mode}, flight={flight}: {error}"))?;
-            if vork_slang::spirv::check_compute_surface(&units[0].bytes).is_err() { traced.insert(mode); }
-        }
-        assert!(traced.contains(&super::layout::MARKER_CAMERA_BOUNDARY), "the VM camera boundary engine no longer traces; traced VM stages: {traced:?}");
         Ok(())
     }
 
@@ -7802,36 +7780,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    #[test]
-    fn vm_auxiliary_stages_pass_vulkan_compute_shape_checks() -> anyhow::Result<()> {
-        use crate::slang_forward::{PathTarget, SHADOW_SHADING_STAGE, SlangScene, SurfaceResponse};
-
-        let store = tempfile::tempdir()?;
-        let mut target = PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store.path().into()));
-        target.check_spirv_shape = true;
-        let programs = crate::programs::Programs::default();
-        let mut scene = SlangScene::queued_mesh();
-        scene.vm_material_stage = true;
-        scene.vm_aux_stages = !0u64;
-
-        for (mode, response, split_shadow) in [
-            (SHADOW_SHADING_STAGE, SurfaceResponse::Full, false),
-            (SHADOW_SHADING_STAGE, SurfaceResponse::Full, true),
-            (SHADOW_SHADING_STAGE, SurfaceResponse::NoFilm, false),
-            (SHADOW_SHADING_STAGE, SurfaceResponse::NoFilm, true),
-            (13, SurfaceResponse::Full, false),
-            (14, SurfaceResponse::Full, false),
-        ] {
-            scene.surface_response = response;
-            scene.split_shadow = split_shadow;
-            let units = scene.path_stage_units(&target, &programs, mode, false, None, false)?;
-            assert_eq!(units.len(), 1);
-            assert!(units[0].builtin_compute, "VM stage {mode} must compile as Vulkan compute");
-        }
-        Ok(())
-    }
-
     #[cfg(vork_private_tests)]
     #[test]
     fn installed_concentric_glass_shells_retain_positive_surface_clearance() -> anyhow::Result<()> {
@@ -8087,7 +8035,30 @@ mod tests {
         }))?;
         doc.render.settings = settings;
         super::INSTALLED_STAGES.set(Some(Vec::new()));
-        let res = renderer.install(doc, std::path::Path::new("."));
+        let guides = renderer.install(doc.clone(), std::path::Path::new("."));
+        let installed = super::INSTALLED_STAGES.take().unwrap();
+        drop(guides?);
+        let (_, _, guides) = installed.into_iter().next().expect("installed path stage");
+        assert!(guides.medium && guides.solid);
+        assert_eq!(guides.first_output_stage(), super::stages::FIRST_OUTPUTS_STAGE);
+        assert_eq!(guides.interior_copies(true), 1);
+
+        let mut unwritten = doc.clone();
+        unwritten.render.settings.disable_denoiser();
+        unwritten.render.aovs.push(vork_scene::v2::from_test_value(json!({"name":"unused","type":"value"}))?);
+        let mut readback = crate::InstallOptions::default();
+        readback.readback.aovs = true;
+        super::INSTALLED_STAGES.set(Some(Vec::new()));
+        let result = renderer.install_with_options(unwritten, std::path::Path::new("."), readback);
+        let installed = super::INSTALLED_STAGES.take().unwrap();
+        drop(result?);
+        let (_, _, queues) = installed.into_iter().next().expect("installed path stage");
+        assert_eq!(queues.first_output_stage(), super::stages::FIRST_OUTPUTS_STAGE);
+
+        super::INSTALLED_STAGES.set(Some(Vec::new()));
+        let mut options = crate::InstallOptions::default();
+        options.cryptomatte.push(crate::CryptoType::Object);
+        let res = renderer.install_with_options(doc, std::path::Path::new("."), options);
         let installed = super::INSTALLED_STAGES.take().unwrap();
         res?;
         let (scene, programs, queues) = installed.into_iter().next().expect("installed path stage");
@@ -8691,8 +8662,6 @@ mod tests {
                 crate::slang_forward::SURFACE_STAGE,
                 false,
                 None,
-                false,
-                None,
                 &cancel,
             )
             .err()
@@ -8700,28 +8669,6 @@ mod tests {
         assert!(err.to_string().contains("cancelled"), "unexpected error: {err:#}");
         assert!(std::fs::read_dir(store.path())?.next().is_none(), "cancelled build must not compile or write cache");
         Ok(())
-    }
-
-    #[test]
-    fn vm_ready_mask_is_atomic_and_pinned_across_request_batches() {
-        let vm_mask = (1u64 << crate::slang_forward::AUTHORED_SURFACE_STAGE) | (1u64 << 12);
-        let direct_bit = 1u64 << 2;
-        // Partial VM completion (stage 58 ready, stage 12 pending) holds back the whole VM generation.
-        let partial_raw = !0u64 & !(1u64 << 12) & !direct_bit;
-        let partial = super::atomic_vm_ready_mask(partial_raw, vm_mask);
-        assert_eq!(partial & vm_mask, 0, "VM generation must stay fallback until all VM stages are ready");
-        assert_eq!(partial & direct_bit, 0);
-
-        // Once both VM stages complete, the whole VM generation flips atomically at a request boundary.
-        let complete_raw = !0u64;
-        let complete = super::atomic_vm_ready_mask(complete_raw, vm_mask);
-        assert_eq!(complete & vm_mask, vm_mask);
-
-        // Mid-request sample-batch refresh adopts interchangeable non-VM stages (`direct_bit`)
-        // while keeping the VM/native generation pinned to what the request started with.
-        let mid_request = super::pin_vm_generation(partial, complete, vm_mask);
-        assert_eq!(mid_request & direct_bit, direct_bit, "interchangeable direct stage may flip mid-request");
-        assert_eq!(mid_request & vm_mask, 0, "VM/native generation must stay pinned until the next request boundary");
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -9152,75 +9099,6 @@ mod tests {
                 assert_eq!(decode(total - 1, pixels, planes), (pixels - 1, planes - 1));
             }
         }
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    #[test]
-    fn vulkan_vm_stages_clear_dontinline_and_keep_single_vm_call() -> anyhow::Result<()> {
-        use crate::slang_forward::{AUTHORED_SURFACE_STAGE, PathTarget, SHADOW_SHADING_STAGE, SlangScene};
-        let store = tempfile::tempdir()?;
-        let target = PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store.path().into()));
-        let programs = crate::programs::Programs::default();
-        let mut scene = SlangScene::queued_mesh();
-        scene.vm_material_stage = true;
-        scene.vm_aux_stages = !0u64;
-        // Exercise Full-film shadow shading (mode 12) too so !no_film never
-        // re-enables transforms.driver_inline = false on VM compute stages.
-        scene.surface_response = crate::slang_forward::SurfaceResponse::Full;
-
-        let inspect = |bytes: &[u8]| -> (usize, usize) {
-            let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-            let mut dont_inline = 0usize;
-            let mut vm_fn_id = None;
-            let mut i = 5usize;
-            while i < words.len() {
-                let op = words[i] & 0xffff;
-                let len = (words[i] >> 16) as usize;
-                assert!(len >= 1 && i + len <= words.len());
-                if op == 5 && len >= 3 {
-                    // OpName <target> <literal string>
-                    let name_bytes: Vec<u8> = words[i + 2..i + len].iter().flat_map(|w| w.to_le_bytes()).collect();
-                    let nul = name_bytes.iter().position(|&b| b == 0).unwrap_or(name_bytes.len());
-                    if let Ok(name) = std::str::from_utf8(&name_bytes[..nul])
-                        && name.starts_with("vm_eval_surface_status")
-                    {
-                        vm_fn_id = Some(words[i + 1]);
-                    }
-                } else if op == 54 && len >= 4 && (words[i + 3] & 0x2) != 0 {
-                    dont_inline += 1;
-                }
-                i += len;
-            }
-            let mut vm_calls = 0usize;
-            if let Some(target_id) = vm_fn_id {
-                let mut i = 5usize;
-                while i < words.len() {
-                    let op = words[i] & 0xffff;
-                    let len = (words[i] >> 16) as usize;
-                    if op == 57 && len >= 4 && words[i + 3] == target_id {
-                        vm_calls += 1;
-                    }
-                    i += len;
-                }
-            }
-            (dont_inline, vm_calls)
-        };
-
-        for mode in [AUTHORED_SURFACE_STAGE, SHADOW_SHADING_STAGE, 22, 27, 13, 14] {
-            let units = scene.path_stage_units(&target, &programs, mode, false, None, false)?;
-            assert_eq!(units.len(), 1, "VM stage {mode} must compile as a single callable-free unit");
-            assert!(units[0].builtin_compute, "VM stage {mode} must compile as Vulkan compute");
-            let (dont_inline, vm_calls) = inspect(&units[0].bytes);
-            eprintln!("VM stage {mode}: bytes={} dont_inline={dont_inline} vm_calls={vm_calls}", units[0].bytes.len());
-            assert_eq!(
-                dont_inline, 0,
-                "VM compute stage {mode} must clear OpFunction DontInline (issue #6466 / #5865)"
-            );
-            if mode == AUTHORED_SURFACE_STAGE {
-                assert_eq!(vm_calls, 1, "stage 58 must share the VM across surface and emission evaluation");
-            }
-        }
-        Ok(())
     }
 }
 

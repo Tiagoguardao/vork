@@ -86,7 +86,7 @@ pub struct PathQuality {
     #[serde(deserialize_with = "super::numeric")]
     #[schemars(range(min = 0.0))]
     pub light_sampling_threshold: f32,
-    /// Widen unresolved glossy highlights at the first camera hit to reduce animation shimmer. Preserve solid refraction and straight-through transmission on smooth thin glass.
+    /// Supply camera pixel footprints to authored triangle materials at primary hits.
     pub specular_antialiasing: bool,
     pub animated_seed: bool,
     pub film_filter: PathFilmFilter,
@@ -769,7 +769,7 @@ mod tests {
                 let settings = profile.resolve(&Default::default()).unwrap();
                 let raster = settings.integrator.raster().unwrap();
                 assert_eq!(raster.transmission_bounces, depth);
-                assert_eq!(raster.refraction == Refraction::Environment, depth == 0);
+                assert_eq!(raster.refraction, Refraction::Screen);
             }
         }
     }

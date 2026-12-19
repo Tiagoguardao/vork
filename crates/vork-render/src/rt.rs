@@ -1781,6 +1781,8 @@ fn emitter_primitive_count(draw: &install::Draw, point_shape: Option<&PointShape
 }
 
 impl Rays {
+    pub(crate) fn grouped_placements(&self) -> bool { !self.visibility_groups.is_empty() }
+
     pub(crate) fn prepare_triangles(&self, r: &Renderer, draws: &[install::Draw],
         materials: &[Material], index: usize, replacement: &install::Draw, kept_history: bool) -> Result<Option<TriangleEdit>> {
         if self.emitter_weights.as_ref().is_some_and(|p| p.has_directory) || self.hit_record_words[index].is_none() || self.blas[index].is_none()

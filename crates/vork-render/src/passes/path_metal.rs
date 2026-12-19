@@ -396,68 +396,6 @@ fn pipeline_with_table(
         Ok(crate::pipelines::Drawn::inline(pipeline))
 }
 
-/// Compile a native Metal path stage on the background worker after the first
-/// frame submits on `fallback`, cancelling cooperatively if the foreground
-/// render drops before completion. Uses the inlined switch form when
-/// `specialize` permits it (`<= 64` callables), otherwise a visible function
-/// table.
-#[cfg(target_os="macos")]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn background_metal_stage(
-    r: &crate::Renderer,
-    fallback: wgpu::ComputePipeline,
-    scene: crate::slang_forward::SlangScene,
-    programs: crate::programs::Programs,
-    layout: wgpu::PipelineLayout,
-    mode: u32,
-    shader_mode: u32,
-    flight: bool,
-    capacity: (u32, u32),
-    specialize: bool,
-    mask_callables: Option<Vec<bool>>,
-) -> crate::graph::TraceVariant {
-    let target = crate::slang_forward::PathTarget::new(r);
-    let compiler = r.metal_path_compiler();
-    crate::pipelines::Drawn::after_first_submit(
-        fallback,
-        compiler,
-        mode,
-        vork_limits::compiler::PATH_DRIVER_WORKING_SET,
-        move |worker, mut permit, cancel| {
-            cancel.check()?;
-            permit.use_per_call_admission();
-            let mut code = scene.path_stage_units_cancellable(
-                &target, &programs, shader_mode, flight, None, false, None, &cancel,
-            )?;
-            cancel.check()?;
-            if let Some(mask) = &mask_callables {
-                for (i, &keep) in mask.iter().enumerate() {
-                    if !keep && let Some(slot) = code.get_mut(i + 1) {
-                        *slot = super::StageCode::unused();
-                    }
-                }
-            }
-            let active = super::metal_active_code(&scene, shader_mode, &code);
-            let source = std::str::from_utf8(&active[0].bytes)?;
-            if specialize
-                && super::specializes_stage(shader_mode, active.len().saturating_sub(1), 64)
-                && active[0].callable_table
-            {
-                let (inlined, math_mode) = specialized(active)?;
-                cancel.check()?;
-                return worker.background_path_stage(&layout, &inlined, None, super::GROUP_WIDTH, math_mode);
-            }
-            let plan = super::metal_caller_plan(shader_mode, active[0].callable_table, active.len() > 1);
-            let filtered = super::metal_coverage_required(&scene, shader_mode);
-            let StageSources { caller, caller_math_mode, functions } = stage_sources(
-                source, active, capacity, plan.table, filtered, scene.stage_active_callables(shader_mode),
-            )?;
-            cancel.check()?;
-            worker.background_path_stage(&layout, &caller, functions.map(hal_material_units), super::GROUP_WIDTH, caller_math_mode)
-        },
-    )
-}
-
 // Metal consumes group counts while path stages consume item counts. Transfer
 // the final queue size into threadgroup dimensions in the same serial encoder as
 // its consumer. A separate indirect buffer keeps wgpu resource usages disjoint.

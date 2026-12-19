@@ -20,6 +20,25 @@ pub(crate) fn record_fields(buffers:&[wgpu::Buffer], bytes:u64, per_buffer:u32)-
     }).collect()
 }
 
+// A cold pass measures single samples. Size the next batch for a full
+// dispatch at the measured rate. The pacer can still cut pixels and bounds
+// the combined cost when several dispatches share one submission.
+fn reflection_batch(ms_per_group_sample: f64, dispatch_groups: u32) -> u32 {
+    let sample_ms = ms_per_group_sample * f64::from(dispatch_groups);
+    if sample_ms <= 0. { return 1; }
+    ((crate::raster_budget::PACED_CHUNK_TARGET_MS / sample_ms) as u32)
+        .clamp(1, constants::REFLECTION_BATCH_SAMPLES)
+}
+
+#[test]
+fn reflection_batches_follow_measured_dispatch_cost() {
+    assert_eq!(reflection_batch(0., 1024), 1);
+    let rate = crate::raster_budget::PACED_CHUNK_TARGET_MS / 1024.;
+    assert_eq!(reflection_batch(rate, 2048), 1);
+    assert_eq!(reflection_batch(rate, 128), 8);
+    assert_eq!(reflection_batch(rate, 1), constants::REFLECTION_BATCH_SAMPLES);
+}
+
 pub(crate) struct Resources {
     pub(crate) output: wgpu::TextureView,
 }
@@ -60,43 +79,50 @@ impl Resources {
         let record_fields=record_fields(reflection_records,v.reflection_field_bytes,v.reflection_fields_per_buffer);
         let wavefront_max_hits = s.reflections_wavefront.as_ref().map(|_| crate::rt::secondary_wavefront_max_hits(d));
         let classes = constants::REFLECTION_CLASSES;
-        // ReflectionSlots scans 32-sample bitmask words (`begin / 32`), so the
-        // batch size must always remain REFLECTION_BATCH_SAMPLES (32) to avoid
-        // repeating samples across phases when samples <= 32.
-        let batch = constants::REFLECTION_BATCH_SAMPLES;
         let samples=v.samples();
-        let chunks=samples.div_ceil(batch);
         let packet_pixels=v.packet_storage_pixels;
         let packet_count=if v.packets {v.bands} else {1};
         let threads = crate::native::REFLECTIONS_HITS_COMPUTE.threads.0;
         let stride = d.limits().min_uniform_buffer_offset_alignment.max(32);
+        let budget = if retain_budget { s.reflection_budget.clone() } else { Default::default() };
+        let paced_samples = v.is_metal && !v.spatial_lighting;
+        let batch = constants::REFLECTION_BATCH_SAMPLES;
+        let chunks = if paced_samples { samples } else { samples.div_ceil(batch) };
         let granule = crate::raster_budget::MIN_GROUPS / classes * threads;
-        let phases = if v.spatial_lighting { 2 } else { chunks };
+        // Retained views reuse these uniforms. Store power-of-two partitions
+        // (a geometric series) and select one at encode time from live feedback.
+        let levels = if paced_samples { samples.min(batch).next_power_of_two().ilog2() } else { 0 };
         let mut ranges = Vec::<u32>::new();
         let mut packets = Vec::new();
         let emitters = s.rays.as_ref().map_or(0, |r| r.emitters);
         for packet in 0..packet_count {
             let work = if v.packets { v.work_rows(packet) } else { 0..h };
             let core = if v.packets { v.core_rows(packet) } else { 0..h };
-            let mut dispatch_ranges = Vec::new();
-            for phase in 0..phases {
-                // Trace donors in the halo before resolving only the owned rows.
-                let rows = if v.spatial_lighting && phase == 1 { &core } else { &work };
-                let pixels = rows.start * w..rows.end * w;
-                let sample_start = phase * batch;
-                let sample_end = ((phase + 1) * batch).min(samples);
-                dispatch_ranges.push((u32::try_from(ranges.len() * 4)?, pixels.clone(), phase, sample_start, sample_end));
-                for pixel in pixels.step_by(granule as usize) {
-                    let at = ranges.len();
-                    ranges.resize(at + stride as usize/4, 0);
-                    ranges[at..at+8].copy_from_slice(&[
-                        sample_start, sample_end, emitters,
-                        pixel | if v.direct_keys { 0 } else { constants::REFLECTION_MERGED_SLOTS },
-                        packet_pixels, rows.end*w, work.start*w, if v.spatial_lighting { phase+1 } else { 0 },
-                    ]);
+            let mut partitions = Vec::new();
+            for level in 0..=levels {
+                let batch = if paced_samples { 1 << level } else { batch };
+                let phases = if v.spatial_lighting { 2 } else { samples.div_ceil(batch) };
+                let mut dispatch_ranges = Vec::new();
+                for phase in 0..phases {
+                    // Trace donors in the halo before resolving only the owned rows.
+                    let rows = if v.spatial_lighting && phase == 1 { &core } else { &work };
+                    let pixels = rows.start * w..rows.end * w;
+                    let sample_start = phase * batch;
+                    let sample_end = ((phase + 1) * batch).min(samples);
+                    dispatch_ranges.push((u32::try_from(ranges.len() * 4)?, pixels.clone(), phase, sample_start, sample_end));
+                    for pixel in pixels.step_by(granule as usize) {
+                        let at = ranges.len();
+                        ranges.resize(at + stride as usize/4, 0);
+                        ranges[at..at+8].copy_from_slice(&[
+                            sample_start, sample_end, emitters,
+                            pixel | if v.direct_keys { 0 } else { constants::REFLECTION_MERGED_SLOTS },
+                            packet_pixels, rows.end*w, work.start*w, if v.spatial_lighting { phase+1 } else { 0 },
+                        ]);
+                    }
                 }
+                partitions.push(dispatch_ranges);
             }
-            packets.push(dispatch_ranges);
+            packets.push(partitions);
         }
         let bytes = u64::try_from(ranges.len())? * 4;
         ensure!(bytes <= d.limits().max_buffer_size && bytes <= u64::from(u32::MAX),
@@ -159,15 +185,17 @@ impl Resources {
             layout: &pipeline.get_bind_group_layout(0),
             entries: &entries,
         });
-        let max_pixels = wavefront_max_hits.map_or(constants::REFLECTION_DISPATCH_PIXELS, |max_hits| {
-            let cap = if d.adapter_info().backend == wgpu::Backend::Metal {
-                constants::REFLECTION_DISPATCH_PIXELS
-            } else {
-                65_536
-            };
-            let capped = (max_hits / (classes * samples.min(batch).max(1))).clamp(granule, cap);
-            (capped / granule).max(1) * granule
-        });
+        // Allocate pixel slots for the widest dispatch. Hit storage is shared
+        // across samples, so only the actual batch narrows a wavefront tile.
+        let cap = if v.is_metal { constants::REFLECTION_DISPATCH_PIXELS } else { 65_536 };
+        let pixels_for_batch = move |count: u32| {
+            wavefront_max_hits.map_or(constants::REFLECTION_DISPATCH_PIXELS, |hits| {
+                let pixels = (hits / (classes * count)).clamp(granule, cap);
+                pixels / granule * granule
+            })
+        };
+        let fixed_samples = if paced_samples { 1 } else { samples.min(batch).max(1) };
+        let max_pixels = pixels_for_batch(fixed_samples);
         let refl_wavefront = if let Some(refl_wf) = &s.reflections_wavefront {
             let max_hits = wavefront_max_hits.unwrap();
             let pixel_slots = max_pixels * classes;
@@ -244,10 +272,13 @@ impl Resources {
             None
         };
         let probes = s.probes.as_ref().map(|p| p.read_bind(d));
-        let budget = if retain_budget { s.reflection_budget.clone() } else { Default::default() };
         let spatial = v.spatial_lighting;
-        let cold_ms = crate::raster_budget::reflection_cold_ms(samples.min(batch));
-        let works = packets.into_iter().map(|ranges| {
+        let weight = move |start: u32, end: u32| if paced_samples { end - start } else { 1 };
+        let max_weight = weight(0, samples.min(batch));
+        let cold_ms = crate::raster_budget::reflection_cold_ms(fixed_samples);
+        let works = packets.into_iter().map(|partitions| {
+            let ranges = &partitions[0];
+            let dispatch_groups = max_pixels / threads * classes;
             let trace = trace.clone();
             let pipeline = pipeline.clone();
             let variant = refl_wavefront.as_ref().map(|(_, trace, _)| trace.clone()).unwrap_or_else(|| s.reflections.as_ref().unwrap().clone());
@@ -258,15 +289,17 @@ impl Resources {
             let probes = probes.clone();
             let total_groups: u32 = ranges
                 .iter()
-                .map(|(_, range, _, _, _)| (range.end - range.start).div_ceil(threads).saturating_mul(classes))
+                .map(|(_, range, _, start, end)| (range.end - range.start).div_ceil(threads).saturating_mul(classes * weight(*start, *end)))
                 .fold(0u32, u32::saturating_add);
             crate::raster_budget::Work::adaptive(
-                max_pixels / threads * classes,
+                pixels_for_batch(fixed_samples * max_weight) / threads * classes * max_weight,
                 total_groups,
                 budget.clone(),
                 cold_ms,
                 !v.packets,
-                move |mut range_index, mut pixel_offset, chunk_groups| {
+                move |mut range_index, mut pixel_offset, chunk_groups, rate| {
+                    let level = reflection_batch(rate.unwrap_or(0.), dispatch_groups).ilog2().min(levels);
+                    let ranges = &partitions[level as usize];
                     while let Some((offset, range, phase, sample_start, sample_end)) = ranges.get(range_index) {
                         let span = range.end.saturating_sub(range.start);
                         if pixel_offset >= span {
@@ -274,7 +307,9 @@ impl Resources {
                             pixel_offset = 0;
                             continue;
                         }
-                        let pixels = ((chunk_groups / classes).max(1) * threads).clamp(granule, max_pixels);
+                        let weight = weight(*sample_start, *sample_end);
+                        let max_pixels = pixels_for_batch(fixed_samples * weight);
+                        let pixels = ((chunk_groups / weight / classes).max(1) * threads).clamp(granule, max_pixels);
                         // Keep every dispatch start aligned to `granule` so the prebuilt uniform table indexes directly.
                         let pixels = (pixels / granule).max(1) * granule;
                         let pixel = range.start + pixel_offset;
@@ -300,10 +335,12 @@ impl Resources {
                             dispatch
                         };
                         return Some(crate::raster_budget::AdaptiveChunk {
+                            weight,
                             dispatch,
                             next_range,
                             next_offset,
                             phase_boundary,
+                            repeats_pixels: !spatial,
                         });
                     }
                     None
@@ -569,6 +606,16 @@ struct TestReflectionFields {StructuredBuffer<uint> buffers[REG_VISIBILITY_REFLE
 [shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
     Frame f={};f.flags.x=1.;f.sampling.w=7u;f.post.z=1.;f.projection.xy=1.;
     f.vp=float4x4(1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.);f.inverse_vp=f.vp;f.view=f.vp;
+    if (id.x>=23u) {
+        let start=id.x-23u;
+        var phase=ReflectionSlots(slots,uint2(2u),int2(0),f,0u,start,start+1u);
+        ReflectionSite site;uint index;
+        var counts=float4(0.);
+        while (phase.next(slots,records,film,f,site,index)) {
+            counts+=float4(1.,float(index),float(phase.consume_baseline()),0.);
+        }
+        result[id.x]=counts;return;
+    }
     if (id.x>=17u) {
         f.sampling.w=1u;
         var direct=ReflectionSlots(slots,uint2(2u),int2(1),f,0u,0u,1u,false);
@@ -668,7 +715,7 @@ struct TestReflectionFields {StructuredBuffer<uint> buffers[REG_VISIBILITY_REFLE
         let record_fields=record_fields(&records,field_bytes,per_buffer);
         let film:Vec<u32>=(0..7).flat_map(|i|crate::sampling::offset(i,7).map(f32::to_bits)).collect();
         let film=crate::init(d,"reflection film fixture",bytemuck::cast_slice(&film),wgpu::BufferUsages::STORAGE);
-        let groups=23u32;
+        let groups=28u32;
         let output=crate::gpu_memory::buffer(d,&wgpu::BufferDescriptor {label:None,size:u64::from(groups)*16,
             usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
         let bind=d.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[
@@ -690,6 +737,10 @@ struct TestReflectionFields {StructuredBuffer<uint> buffers[REG_VISIBILITY_REFLE
         assert_eq!(values[11][0],0.,"zero packed response must not contribute reflective coverage");
         assert_eq!(values[12][0],1.,"rough response remains traceable without a roughness cutoff");
         assert_eq!(values[13][3],1./7.,"World-excluded coverage was lost");
+        // Samples 0..3 share a slot. Sample 3 starts a new one and 4 is uncovered.
+        assert_eq!(&values[23..28], &[
+            [1.,0.,1.,0.], [1.,1.,0.,0.], [1.,2.,0.,0.], [1.,3.,1.,0.], [0.;4],
+        ]);
         assert_eq!(values[14][0],-1.,"World-enabled correction was diluted by an excluded slot");
         assert_eq!(values[15][0],0.,"World-excluded black hit subtracted World radiance");
         assert!((values[17][0]-1.).abs()<1e-6 && (values[17][1]-1.).abs()<1e-6);

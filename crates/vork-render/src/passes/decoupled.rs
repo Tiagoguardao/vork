@@ -167,12 +167,8 @@ fn view_bindings_with_pool(shape: ViewShape, [w, h]: [u32; 2], samples: u32, poo
         records * metadata_words(samples) * 4
             + if shape.transparent {pixels * u64::from(samples) * 4} else {0}
     };
-    // Twelve packed words per existing dense/pool slot; no fixed object limit.
-    let subsurface = if shape.diffusion {
-        let bytes=records * u64::from(VISIBILITY_DIFFUSION_WORDS) * 4;
-        // Each half is a storage-buffer slice (WebGPU guarantees <=256-byte alignment).
-        if shape.screen_refraction {bytes.div_ceil(256)*256*2} else {bytes}
-    } else {4};
+    // Camera and refraction diffusion use separate bindings of equal size.
+    let subsurface = if shape.diffusion {records * u64::from(VISIBILITY_DIFFUSION_WORDS) * 4} else {4};
     // Direct visibility has one receiver per pixel; merged visibility keeps one
     // per dense/pool slot. Each packed field is a separate binding.
     let reflections = if shape.reflections { reflection_field_bytes(records) } else {256};
@@ -1719,7 +1715,7 @@ pub(crate) struct View {
     pub(crate) studio_visibility_controls: bool,
     pub(crate) slots: wgpu::Buffer,
     pub(crate) subsurface_records: wgpu::Buffer,
-    pub(crate) refraction_source: Option<wgpu::TextureView>,
+    pub(crate) refraction_source: Option<(wgpu::TextureView,wgpu::Buffer)>,
     /// Each slot's reflection record and each pixel's reflection reconstruction
     /// guides, for the reflection passes (passes/reflections.rs).
     pub(crate) reflection_records: Vec<wgpu::Buffer>,
@@ -1767,7 +1763,7 @@ pub(crate) struct View {
     evaluation_groups:u32,
     expected_evaluation_groups: u32,
     max_band_compose_groups: u32,
-    is_metal: bool,
+    pub(super) is_metal: bool,
     ray_refraction: bool,
     max_camera_stripes: u32,
     evaluation_budget: [Vec<crate::raster_budget::Budget>; 2],
@@ -2017,6 +2013,8 @@ impl View {
         });
         let slot_records=if direct_keys {storage_pixels} else {storage_pixels * u64::from(VISIBILITY_SLOTS) + pool};
         let subsurface_records = s.transients.buffer(d, "subsurface records", capture_bytes, wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC);
+        let receiver_records = s.transients.buffer(d, "receiver diffusion records",
+            if s.plan.screen_refraction {capture_bytes} else {4}, wgpu::BufferUsages::STORAGE);
         // Keep each packed word in its own aligned slice. Bind fields separately
         // and split allocations at the native limit without changing record indices.
         // SlotLayout.reflection is the common record index in all fields.
@@ -2233,7 +2231,7 @@ impl View {
                 transmittance_offset:u32::try_from(slot_records*metadata_words(samples))?,
                 fibre_light_count:if s.fibre.is_some() {s.light_plan.nodes.len() as u32} else {0},
                 band:work.start,
-                receiver_record_offset:if screen && s.plan.effects.subsurface {u32::try_from(capture_bytes / 8)?} else {0},
+                receiver_record_offset:0,
                 seed:s.render.settings.seed,
                 transport_parts, transport_part:0, packet_pixels:if packets {storage_pixels as u32} else {0}, packet_first_pixel:if packets {u32::try_from(u64::from(work.start)*u64::from(w))?} else {0}, evaluation_first:0, evaluation_group_stride:1,
                 spatial_lights, indirect_words, band_end:work.end, local_lights,
@@ -2292,7 +2290,7 @@ impl View {
         // binding would consume Metal's last slot reserved for buffer sizes.
         let environment_images=s.environment.primary.as_ref().and_then(|p|p.image_data.as_ref()).unwrap_or(&installed.draw_table);
         let read_words=[&slots,&installed.draw_table,&installed.object_draws,environment_images].map(|buffer|wgpu::BufferBinding {buffer,offset:0,size:None});
-        let write_words=[&reflection_guides,&subsurface_records,&evaluation_metadata,&evaluation_bins,&evaluation_allocator,&composition_order,&composition_weights].map(|buffer|wgpu::BufferBinding {buffer,offset:0,size:None});
+        let write_words=[&reflection_guides,&subsurface_records,&evaluation_metadata,&evaluation_bins,&evaluation_allocator,&composition_order,&composition_weights,&receiver_records].map(|buffer|wgpu::BufferBinding {buffer,offset:0,size:None});
         let reflection_fields=crate::passes::reflections::record_fields(&reflection_records,reflection_field_bytes,reflection_fields_per_buffer);
         let transfer_bytes = if installed.prepared_layouts.is_empty() {
             16
@@ -2358,7 +2356,7 @@ impl View {
             ray_refraction,max_camera_stripes,
             evaluation_budget,
             compose_budget: if retain_budget { installed.compose_budget.clone() } else { Default::default() },
-            subsurface_records, refraction_source: (screen && s.plan.effects.subsurface).then(||level_zero.clone()), direct_keys, receivers, normals, stride: sampling.stride, keys, depth, slots, reflection_records, reflection_field_bytes, reflection_fields_per_buffer, reflection_guides, listed, overflow, fragments, passes, transparent_passes, merge_pipeline, shade_pipeline, merge,
+            subsurface_records, refraction_source: (screen && s.plan.effects.subsurface).then(||(level_zero.clone(),receiver_records)), direct_keys, receivers, normals, stride: sampling.stride, keys, depth, slots, reflection_records, reflection_field_bytes, reflection_fields_per_buffer, reflection_guides, listed, overflow, fragments, passes, transparent_passes, merge_pipeline, shade_pipeline, merge,
             shade: [global, material, shadow, hits],
             configs,
             refraction,
@@ -3847,14 +3845,11 @@ mod tests {
     }
 
     #[test]
-    fn receiver_diffusion_storage_is_reserved_only_for_the_combination() {
-        let shape=ViewShape {mesh_corners:None,transparent:true,diffusion:false,reflections:false,screen_refraction:false,boundaries:0,table_only:true,reserved:0};
-        let plain=view_bindings(&wgpu::Limits::default(),shape,[64,64],4);
-        assert_eq!(plain,view_bindings(&wgpu::Limits::default(),ViewShape {screen_refraction:true,..shape},[64,64],4));
-        let sss=view_bindings(&wgpu::Limits::default(),ViewShape {diffusion:true,..shape},[64,64],4);
-        let both=view_bindings(&wgpu::Limits::default(),ViewShape {diffusion:true,screen_refraction:true,..shape},[64,64],4);
-        assert_eq!(sss[..2],both[..2]);
-        assert_eq!(both[2].1,sss[2].1.div_ceil(256)*256*2);
+    fn receiver_diffusion_fits_independent_storage_bindings() {
+        let limits=wgpu::Limits {max_storage_buffer_binding_size:(1<<31)-4,max_buffer_size:1<<31,..Default::default()};
+        let shape=ViewShape {mesh_corners:None,transparent:true,diffusion:true,reflections:false,screen_refraction:true,boundaries:0,table_only:true,reserved:0};
+        let bytes=check_view(&limits,[3840,2160],1,shape).unwrap()[2];
+        assert!(bytes*2>limits.max_storage_buffer_binding_size);
     }
     #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]

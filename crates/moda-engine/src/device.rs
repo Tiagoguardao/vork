@@ -207,27 +207,12 @@ fn choose_samples(flags: wgpu::TextureFormatFeatureFlags, requested: u32) -> u32
 /// device is lost or destroyed, and no retry on the same device will ever
 /// succeed.
 ///
-/// CRITICAL — a [`wgpu::PollError`] is NOT device loss. wgpu 29's `PollError`
-/// has exactly two variants and neither is a loss:
-///   * `PollError::Timeout` — "The requested Wait timed out before the
-///     submission was completed." A SLOW frame (first-render shader compile on
-///     mobile Vulkan, or the platform GPU watchdog returning `VK_TIMEOUT` on a
-///     heavy draw) surfaces here. The device is healthy; the work just hasn't
-///     finished. Treating this as loss drops a healthy engine, forcing the next
-///     open to cold-rebuild and recompile shaders → another slow first render →
-///     another spurious "loss" → a loop. (The mobile readback/submit polls use
-///     `wait_indefinitely`, whose `None` timeout maps to a `u64::MAX` Vulkan
-///     fence wait; a genuine `VK_ERROR_DEVICE_LOST` from that wait maps to
-///     `DeviceError::Lost`, which wgpu handles as fatal and never returns to us
-///     as a `PollError`.) `poll_until_complete_with_budget` in readback.rs
-///     re-polls on `Timeout`, which only works if the classifier does not
-///     condemn it.
-///   * `PollError::WrongSubmissionIndex` — a caller bug (waiting on an index
-///     that was never submitted), not a device condition.
-/// So `PollError` must be excluded; only [`wgpu::BufferAsyncError`] classifies.
+/// A fence timeout can mean a slow frame. Only explicit loss or a failed
+/// map invalidates the engine. A wrong submission index is a caller error.
 pub fn is_device_lost_error(err: &anyhow::Error) -> bool {
     err.chain()
-        .any(|cause| cause.downcast_ref::<wgpu::BufferAsyncError>().is_some())
+        .any(|cause| cause.is::<wgpu::BufferAsyncError>()
+            || matches!(cause.downcast_ref::<wgpu::PollError>(), Some(wgpu::PollError::DeviceLost(..))))
 }
 
 impl GpuContext {
@@ -312,7 +297,7 @@ impl GpuContext {
 
         Ok(GpuContext {
             #[cfg(not(target_arch = "wasm32"))]
-            pipeline_device: Some(std::sync::Arc::new(moda_text_draw::device::PipelineDevice::new(&device, None))),
+            pipeline_device: Some(std::sync::Arc::new(moda_text_draw::device::PipelineDevice::register(&device, Some(queue.clone()), None))),
             device,
             queue,
             adapter_info,
@@ -479,7 +464,7 @@ impl GpuContext {
             .unwrap_or(false);
         Ok(GpuContext {
             #[cfg(not(target_arch = "wasm32"))]
-            pipeline_device: Some(std::sync::Arc::new(moda_text_draw::device::PipelineDevice::new(&device, None))),
+            pipeline_device: Some(std::sync::Arc::new(moda_text_draw::device::PipelineDevice::register(&device, Some(queue.clone()), None))),
             device,
             queue,
             adapter_info,
@@ -565,6 +550,12 @@ mod tests {
     }
 
     #[test]
+    fn explicit_poll_loss_survives_readback_context() {
+        let lost = wgpu::PollError::DeviceLost(wgpu::DeviceLostReason::Parent, "lost".into());
+        assert!(is_device_lost_error(&anyhow::Error::new(lost).context("readback")));
+    }
+
+    #[test]
     fn poll_timeout_is_not_device_loss() {
         // REGRESSION GUARD (the bug that broke mobile canvas-open): a poll
         // timeout is a SLOW frame on a healthy device — a first-render shader
@@ -582,7 +573,7 @@ mod tests {
 
     #[test]
     fn poll_wrong_submission_index_is_not_device_loss() {
-        // The other `PollError` variant — a caller bug, not a device condition.
+        // A wrong index — a caller bug, not a device condition.
         let wrong = anyhow::Error::new(wgpu::PollError::WrongSubmissionIndex(7, 3))
             .context("device poll after submit");
         assert!(!is_device_lost_error(&wrong));

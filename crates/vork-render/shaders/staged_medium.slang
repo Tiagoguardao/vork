@@ -858,6 +858,27 @@ uint medium_range_payload(float3 absorption,float3 scattering,float3 emission,bo
         && !any(absorption<float3(0.)) && !any(scattering<float3(0.));
     return physical && overflow ? 0x7f800000u : 0u;
 }
+// Mix the surviving channel distribution equally with uniform RGB before
+// each proposal. Even a transparent survivor leaves at least half the
+// uniform collision hazard. The deferred wavelength keeps its RGB prior.
+struct MediumChannelFlight {
+    float3 prior;
+    float event_probability(float3 ratio) {
+        let event=dot(prior,ratio);
+        return event/(event+dot(prior,float3(1.)-ratio));
+    }
+    float vertex_density(float3 extinction) {
+        return dot(prior/(prior.x+prior.y+prior.z),extinction);
+    }
+    [mutating] float3 survived(float3 ratio,bool deferred) {
+        let remaining=prior*(float3(1.)-ratio);
+        let posterior=remaining/(remaining.x+remaining.y+remaining.z);
+        let weight=posterior/prior;
+        if(!deferred) prior=.5*(posterior+float3(1./3.));
+        return weight;
+    }
+};
+
 // Likelihood of this RGB-sampled free flight at the deferred wavelength.
 // Densities and roulette decisions remain those of the sampled proposal.
 struct PrefixMediumWeight {
@@ -1158,6 +1179,7 @@ bool advance_medium(float3 origin,float3 direction,float limit,uint candidates,f
 #endif
     var cursor=0.;vertex={};distance=limit;
     light_point={};
+    MediumChannelFlight channels={float3(1./3.)};
     uint selection_rng=pixel_hash(rng^0xee2a3c71u);
     uint emission_rng=pixel_hash(rng^0x9a358cafU);
 #ifdef VORK_MEDIUM_LOCAL_LIGHTS
@@ -1309,20 +1331,21 @@ bool advance_medium(float3 origin,float3 direction,float limit,uint candidates,f
                     cursor=medium.end;
                     break;
                 }
-                let extinction=medium_channel_mean(medium.extinction);
                 let ratio=medium_collision_ratio(medium.extinction,rate);
-                let real=medium_channel_mean(ratio);
+                let real=channels.event_probability(ratio);
+                let vertex_density=channels.vertex_density(medium.extinction);
                 if(path_random(rng)<real) {
 #ifdef VORK_MEDIUM_LOCAL_LIGHTS
                     if(arc.upper>arc.lower) {
                         let guide_rate=medium_rescale(float3(arc.pdf(candidate-interval_start)),rate.log_scale).x;
-                        analytic_weight=extinction/(extinction+guide_rate);
+                        let guide_competitor=medium_channel_mean(medium.extinction);
+                        analytic_weight=guide_competitor/(guide_competitor+guide_rate);
                     }
 #endif
-                    if(prefix.enabled) prefix.weight/=extinction;
-                    throughput/=extinction;distance=candidate;vertex=medium;return true;}
+                    if(prefix.enabled) prefix.weight/=vertex_density;
+                    throughput/=vertex_density;distance=candidate;vertex=medium;return true;}
                 medium_tracking_observe(collision_work,ratio);
-                let null_weight=(float3(1.)-ratio)/(1.-real);
+                let null_weight=channels.survived(ratio,prefix.enabled);
                 prefix.null_collision(medium.extinction,rate,real);
                 throughput*=null_weight;
                 VORK_COVERAGE_ATTENUATE(null_weight)
@@ -1557,20 +1580,21 @@ bool advance_medium(float3 origin,float3 direction,float limit,uint candidates,f
                     cursor=medium.end;
                     break;
                 }
-                let extinction=medium_channel_mean(point.extinction);
                 let ratio=medium_collision_ratio(point.extinction,rate);
-                let real=medium_channel_mean(ratio);
+                let real=channels.event_probability(ratio);
+                let vertex_density=channels.vertex_density(point.extinction);
                 if(path_random(rng)<real) {
 #ifdef VORK_MEDIUM_LOCAL_LIGHTS
                     if(arc.upper>arc.lower) {
                         let guide_rate=medium_rescale(float3(arc.pdf(candidate-interval_start)),rate.log_scale).x;
-                        analytic_weight=extinction/(extinction+guide_rate);
+                        let guide_competitor=medium_channel_mean(point.extinction);
+                        analytic_weight=guide_competitor/(guide_competitor+guide_rate);
                     }
 #endif
-                    if(prefix.enabled) prefix.weight/=extinction;
-                    throughput/=extinction;distance=candidate;vertex=point;return true;}
+                    if(prefix.enabled) prefix.weight/=vertex_density;
+                    throughput/=vertex_density;distance=candidate;vertex=point;return true;}
                 medium_tracking_observe(collision_work,ratio);
-                let null_weight=(float3(1.)-ratio)/(1.-real);
+                let null_weight=channels.survived(ratio,prefix.enabled);
                 prefix.null_collision(point.extinction,rate,real);
                 throughput*=null_weight;
                 VORK_COVERAGE_ATTENUATE(null_weight)

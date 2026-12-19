@@ -9,6 +9,7 @@ publish = false
 description = "Moda's text drawing on the GPU: the vector glyph lane's batches and the extracted text pipelines."
 
 [dependencies]
+vork-gpu-wait = { path = "../vork-gpu-wait" }
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 half = "2"

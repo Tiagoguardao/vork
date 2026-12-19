@@ -7121,7 +7121,7 @@ pub struct Engine {
     /// render compiles its pipelines inside the fence wait; on watchdog-
     /// interrupting drivers that can exhaust the steady-state poll budget and
     /// surface a spurious load failure (succeeds on a warm retry). The first
-    /// readback therefore gets a larger timeout-retry budget; this flag flips
+    /// readback therefore gets a larger completion budget; this flag flips
     /// it back to steady state afterward.
     #[cfg(test)]
     first_readback_done: std::cell::Cell<bool>,
@@ -7167,8 +7167,6 @@ pub struct Engine {
     vertex_chunks: std::cell::Cell<[usize; 2]>,
     /// The (opaque, transparent) vertex streams' residency ([`PhaseResidency`]); `None`: packed in plan order.
     vertex_residency: std::cell::RefCell<[Option<PhaseResidency>; 2]>,
-    /// Vertex residency on (default; off for A/Bs and tests of the packed-afresh path).
-    vertex_residency_on: std::cell::Cell<bool>,
     /// Vertex residency for retained offscreen frames too (a host that draws every frame of a clip).
     offscreen_residency: std::cell::Cell<bool>,
     /// Background blurs narrower than this (their blur reach on screen, device px) are drawn plainly on the next
@@ -8309,7 +8307,6 @@ impl Engine {
             vertex_chunk_bytes: std::cell::Cell::new(None),
             vertex_chunks: std::cell::Cell::new([1, 1]),
             vertex_residency: std::cell::RefCell::new([None, None]),
-            vertex_residency_on: std::cell::Cell::new(true),
             offscreen_residency: Default::default(),
             motion_blur_min_px: std::cell::Cell::new(0.0),
             solid_run_merging: std::cell::Cell::new(true),
@@ -8749,18 +8746,6 @@ impl Engine {
     pub fn set_offscreen_vertex_residency(&self, on: bool) {
         if self.offscreen_residency.replace(on) != on {
             self.bump_pool_epoch();
-            *self.vertex_residency.borrow_mut() = [None, None];
-        }
-    }
-
-    /// Vertex residency on or off (on by default); off drops what it holds.
-    pub fn set_vertex_residency(&self, on: bool) {
-        if self.vertex_residency_on.replace(on) != on {
-            // Resident solids read the draw's instance; packed solids carry their owner per vertex. A packet
-            // built in the other mode holds the other encoding: it must not be hit, patched or replayed.
-            self.bump_pool_epoch();
-        }
-        if !on {
             *self.vertex_residency.borrow_mut() = [None, None];
         }
     }
@@ -9748,19 +9733,13 @@ impl Engine {
         let target = self.render_plan_to_texture(plan)?;
         drop(encode);
         let wait = crate::prof::span("gpu.wait");
-        // Tolerate the GPU watchdog interrupting a slow first-render fence wait
-        // with `PollError::Timeout` (NOT device loss — see
-        // `device::is_device_lost_error`); re-poll a bounded number of times so
-        // a legitimately slow compile settles instead of failing the render.
-        // The first render after device creation compiles every pipeline it
-        // touches inside this wait, so it gets the larger first-render budget;
-        // subsequent renders drop back to steady state.
-        let poll_retries = if self.first_readback_done.get() {
-            crate::readback::READBACK_POLL_TIMEOUT_RETRIES
+        // Allow for the first render compiling its pipelines during this wait.
+        let transfer_timeout = if self.first_readback_done.get() {
+            crate::readback::TRANSFER_TIMEOUT
         } else {
-            crate::readback::READBACK_POLL_TIMEOUT_RETRIES_FIRST
+            crate::readback::FIRST_TRANSFER_TIMEOUT
         };
-        crate::readback::poll_until_complete_with_budget(&self.gpu.device, None, poll_retries)
+        moda_text_draw::device::wait_for_transfer(&self.gpu.device, &self.gpu.queue, None, Some(transfer_timeout))
             .context("device poll after submit")?;
         drop(wait);
         let _readback = crate::prof::span("gpu.readback");
@@ -9770,7 +9749,7 @@ impl Engine {
             &target,
             plan.width_px,
             plan.height_px,
-            poll_retries,
+            transfer_timeout,
         )?;
         // The cold compile is paid; every later readback uses steady state.
         self.first_readback_done.set(true);
@@ -11168,7 +11147,6 @@ impl Engine {
         // The engine's residency is the outermost render's: a capture's render packs its own streams and leaves it be.
         let mut residency = if outermost { self.vertex_residency.borrow_mut().take_all() } else { [None, None] };
         let resident_lane = self.retained
-            && self.vertex_residency_on.get()
             && outermost
             && packet_plan.is_some()
             && (present_view.is_some() || self.offscreen_residency.get());
@@ -14930,7 +14908,7 @@ mod tests {
                         let submission = gpu.queue.submit([encoder.finish()]);
                         let (tx, rx) = std::sync::mpsc::channel();
                         read.map_async(wgpu::MapMode::Read, .., move |result| tx.send(result).unwrap());
-                        moda_text_draw::device::wait(&gpu.device, Some(submission))?;
+                        moda_text_draw::device::wait_for_transfer(&gpu.device, &gpu.queue, Some(submission), None)?;
                         rx.recv()??;
                         let mapped = read.slice(..).get_mapped_range();
                         let words: &[u32] = bytemuck::cast_slice(&mapped);

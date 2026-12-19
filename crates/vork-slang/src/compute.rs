@@ -159,6 +159,9 @@ pub const COMPUTE_ATOMICS: &[&str] = &["add","sub","min","max","and","or","xor",
 // Scalar binding slots are linked at pipeline creation. Slang compiles the
 // authored module once, independently of how many physical pages back it.
 pub const COMPUTE_PAGE_INTERFACE: &str = r#"
+// The layout is immutable for the dispatch. Mark the opaque lookup pure so Slang
+// can discard unused global initializer calls after moving live uses into functions.
+[__readNone]
 uint4 vork_binding_record(uint i) { __target_switch { case wgsl: __intrinsic_asm "vork_binding_record($0)"; } }
 uint2 vork_binding_address(uint i,uint word) { __target_switch { case wgsl: __intrinsic_asm "vork_binding_address($0,$1)"; } }
 uint vork_page_read(uint2 a) { __target_switch { case wgsl: __intrinsic_asm "vork_page_read($0)"; } }
@@ -312,6 +315,36 @@ mod tests {
         assert_eq!(names, ["rate", "amount"]);
         let words = program.inputs.pack(&BTreeMap::new(), |_, _| unreachable!())?;
         assert!(words.iter().all(|&word| word == 0));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires pinned Slang"]
+    fn static_constants_use_runtime_binding_records_at_dispatch() -> Result<()> {
+        let header = String::from(COMPUTE_PAGE_INTERFACE) + "
+            struct Tick {uint frame;float time;float dt;uint reserved;};
+            [[vk::binding(0,0)]] ConstantBuffer<Tick> vork_tick;
+            struct Offset {uint4 value;};
+            [[vk::binding(1,0)]] ConstantBuffer<Offset> vork_offset;
+            property uint3 grid_dims { get { return vork_binding_record(0u).xyz; } }
+            property uint grid_count { get { return vork_binding_record(0u).w; } }
+            void grid_store(uint j, float v) {
+                vork_page_write(vork_binding_address(0u, j), asuint(v));
+            }";
+        let program = Compiler::discover().compile_compute(
+            "struct Inputs {};
+             static const float h = 1.0 / float(grid_dims.x);
+             static const uint n = grid_count;
+             void compute(ComputeContext c, Inputs i) {
+                 if (c.id.x < n) grid_store(c.id.x, h);
+             }",
+            Path::new("runtime-grid.slang"),
+            &header,
+            64,
+        )?;
+        // Compilation validates the WGSL. Both runtime reads must remain live.
+        assert!(program.wgsl.contains("vork_binding_record("));
+        assert!(program.wgsl.contains("vork_page_write("));
         Ok(())
     }
 

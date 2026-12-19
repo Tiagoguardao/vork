@@ -1089,12 +1089,23 @@ impl PendingMaterial {
         let has_fuzz = !fixed_le("fuzz_weight", 0.);
         has_base_diffuse || has_fuzz
     }
+    pub(crate) fn thin_receiver(&self, tracks: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>) -> bool {
+        if self.record.tag[0] != 0 {
+            return self.transmissive && !self.known_solid_transmission() && !self.program_blocks_straight_crossing;
+        }
+        let animated = self.unique.as_ref().and_then(|name| tracks.get(name))
+            .is_some_and(|fields| fields.contains("geometry_thin_walled"));
+        self.possible_wall(true, animated)
+    }
     fn wall_transmission(&self,thin: bool) -> bool {
+        self.possible_wall(thin, self.unique.is_some())
+    }
+    fn possible_wall(&self, thin: bool, animated: bool) -> bool {
         if !thin && self.record.tag[2] & vork_slang::registry::FLAG_NO_SOLID_BOUNDARY != 0 {
             return false;
         }
         let input=param("geometry_thin_walled").0;
-        self.transmissive && (self.record.tag[0]!=0 || self.unique.is_some()
+        self.transmissive && (self.record.tag[0]!=0 || animated
             || (self.record.values[value_word(input)]!=0.)==thin
             || self.record.inputs[input]&constants::MATERIAL_TAP_INDEX_MASK!=0)
     }
@@ -4730,7 +4741,7 @@ fn phased_programs_keep_their_material_prefix() -> Result<()> {
 
 /// Writes program bin representatives (`tag[1]`) across only the `record_count`
 /// `MaterialRecord` entries at the start of `records`, leaving the trailing
-/// `material_words` region (program inputs, tables, VM bytecode) untouched.
+/// `material_words` region (program inputs, tables) untouched.
 fn apply_program_bins(
     records: &mut [u8],
     record_count: usize,
@@ -4765,7 +4776,7 @@ fn set_program_bins_only_updates_material_records_prefix() {
     rec1.tag[0] = 3;
     let mut bytes = bytemuck::cast_slice(&[rec0, rec1]).to_vec();
     let tail_start = bytes.len();
-    // Append a `material_words` tail (e.g. VM bytecode) whose word at a
+    // Append a `material_words` tail whose word at a
     // MaterialRecord-stride boundary matches a program tag in `bins`.
     let mut tail = vec![0xdead_beef_u32; stride / 4 * 2];
     let trap_word = tag_offset / 4;

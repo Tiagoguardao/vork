@@ -327,7 +327,7 @@ fn resolve_timer(
     let submission = queue.submit([enc.finish()]);
     let slice = t.readback.slice(0..bytes);
     slice.map_async(wgpu::MapMode::Read, |_| {});
-    if moda_text_draw::device::wait(device, Some(submission)).is_err() {
+    if moda_text_draw::device::wait_for_transfer(device, queue, Some(submission), None).is_err() {
         t.readback.unmap();
         return None;
     }

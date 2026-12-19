@@ -111,11 +111,17 @@ pub fn path_file_identity(path: &Path) -> io::Result<Option<(u64, u128)>> {
     }
 }
 
-/// A successful read can use matching Unix metadata as a witness only after
-/// the timestamp tick containing the last change had ended before that read.
 #[derive(Clone, Debug)]
 pub struct FileSignal {
     file: Arc<std::fs::File>,
+    witness: FileWitness,
+}
+
+/// A receipt keeps only the binding proved by the completed read. The change
+/// tick must have ended before the read began. Even reuse of the same inode
+/// after that point creates a new ctime, regardless of a restored mtime.
+#[derive(Clone, Debug)]
+pub struct FileWitness {
     target: PathBuf,
     version: FileStat,
     observed_ns: i128,
@@ -177,34 +183,22 @@ impl FileSignal {
         let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
         let observed_ns = i128::try_from(elapsed.as_nanos()).ok()?;
         let version = FileStat::read(file.metadata().ok()?)?;
-        Some(Self { target: path.canonicalize().ok()?, file, version, observed_ns })
+        Some(Self { file, witness: FileWitness { target: path.canonicalize().ok()?, version, observed_ns } })
     }
-    // Reads use independent file offsets. Once the value has been observed,
-    // its metadata witness only needs to keep the inode alive.
-    fn retain_pin(mut self) -> Self {
-        use std::{collections::HashMap, fs::File, sync::{LazyLock, Weak}};
-        type Pins = HashMap<(u64, u64), Weak<File>>;
-        static PINS: LazyLock<Mutex<Pins>> = LazyLock::new(Mutex::default);
-        let mut pins = PINS.lock().unwrap();
-        let inode = (self.version.device, self.version.inode);
-        if let Some(pin) = pins.get(&inode).and_then(Weak::upgrade) {
-            self.file = pin;
-        } else {
-            if pins.len() == pins.capacity() {
-                pins.retain(|_, file| file.strong_count() > 0);
-            }
-            pins.insert(inode, Arc::downgrade(&self.file));
-        }
-        self
+    fn into_witness(self) -> Option<FileWitness> {
+        self.matches_file().then_some(self.witness)
     }
-    pub fn target(&self) -> &Path { &self.target }
+    fn matches_file(&self) -> bool {
+        self.file.metadata().ok().and_then(FileStat::read) == Some(self.witness.version)
+    }
+    pub fn target(&self) -> &Path { &self.witness.target }
     pub fn file(&self) -> &std::fs::File { &self.file }
     pub fn refreshed(&self, path: &Path) -> Option<Self> {
-        let next = Self::held(&self.target, self.file.clone())?;
-        next.matches_binding(path).then_some(next)
+        let next = Self::held(&self.witness.target, self.file.clone())?;
+        next.witness.matches_binding(path).then_some(next)
     }
     pub fn current(&self, path: &Path) -> bool {
-        self.observed_ns > self.version.proof_after_ns() && self.matches_binding(path)
+        self.matches_file() && self.witness.current(path)
     }
     /// Identify a racily clean file binding for a host-local cache. Re-observe
     /// the path before reusing the cached value.
@@ -213,8 +207,8 @@ impl FileSignal {
             return None;
         }
         let mut hash = blake3::Hasher::new();
-        hash.update(self.target.as_os_str().as_encoded_bytes());
-        let FileStat { device, inode, size, modified, changed } = self.version;
+        hash.update(self.witness.target.as_os_str().as_encoded_bytes());
+        let FileStat { device, inode, size, modified, changed } = self.witness.version;
         for field in [device, inode, size] {
             hash.update(&field.to_le_bytes());
         }
@@ -224,10 +218,14 @@ impl FileSignal {
         }
         Some(hash.finalize())
     }
+}
+
+impl FileWitness {
+    pub fn current(&self, path: &Path) -> bool {
+        self.observed_ns > self.version.proof_after_ns() && self.matches_binding(path)
+    }
     fn matches_binding(&self, path: &Path) -> bool {
-        let stamp = |meta: io::Result<std::fs::Metadata>| meta.ok().and_then(FileStat::read);
-        stamp(self.file.metadata()) == Some(self.version)
-            && stamp(path.metadata()) == Some(self.version)
+        path.metadata().ok().and_then(FileStat::read) == Some(self.version)
             && path.canonicalize().is_ok_and(|target| target == self.target)
     }
 }
@@ -240,7 +238,7 @@ pub trait Query: Send + Sync + 'static {
     fn read_bound(&self, _signal: Option<&FileSignal>) -> io::Result<Self::Value> {
         self.read()
     }
-    fn unchanged(&self, signal: &FileSignal, _value: &Self::Value) -> bool {
+    fn unchanged(&self, signal: &FileWitness, _value: &Self::Value) -> bool {
         signal.current(self.key())
     }
 
@@ -255,7 +253,7 @@ trait Witness: Any + Send + Sync {
 }
 struct Observation<Q: Query> {
     query: Q,
-    signal: Mutex<Option<FileSignal>>,
+    signal: Mutex<Option<FileWitness>>,
     result: Result<Q::Value, ReadError>,
 }
 impl<Q: Query> Witness for Observation<Q> {
@@ -285,7 +283,7 @@ impl<Q: Query> Observation<Q> {
         let candidate = self.query.signal();
         let result = self.query.read_bound(candidate.as_ref()).map_err(ReadError::from);
         if result == self.result {
-            *signal = candidate.filter(|signal| result.as_ref().is_ok_and(|value| self.query.unchanged(signal, value))).map(FileSignal::retain_pin);
+            *signal = candidate.and_then(FileSignal::into_witness).filter(|signal| result.as_ref().is_ok_and(|value| self.query.unchanged(signal, value)));
         }
         visit(&result)
     }
@@ -1116,7 +1114,7 @@ impl Receipt {
             })
     }
     /// A new admission can consume a prior file observation when its own binding
-    /// agrees with the old value and the held file still occupies the live path.
+    /// agrees with the old value and the file still occupies the live path.
     pub fn adopt_file<Q: Query>(&self, previous: &Self, query: &Q) {
         let key = (type_name::<Q>(), query.key().to_owned());
         let Some(entry) = previous.0.lock().unwrap().get(&key).cloned() else { return; };
@@ -1173,7 +1171,7 @@ pub fn read_with<Q: Query>(
     // outside the lock and give racing consumers the first published answer.
     let signal = query.signal();
     let observed = held(&query, signal.as_ref()).map_err(ReadError::from);
-    let signal = signal.filter(|signal| observed.as_ref().is_ok_and(|value| query.unchanged(signal, value))).map(FileSignal::retain_pin);
+    let signal = signal.and_then(FileSignal::into_witness).filter(|signal| observed.as_ref().is_ok_and(|value| query.unchanged(signal, value)));
     let mut entries = receipt.0.lock().unwrap();
     result(entries.entry(key).or_insert_with(|| {
         Arc::new(Observation {
@@ -1947,6 +1945,53 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn receipt_can_observe_more_files_than_the_process_limit() -> io::Result<()> {
+        const CHILD: &str = "VORK_TEST_RECEIPT_FD_LIMIT";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", &name, "--nocapture"]).env(CHILD, "1").status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let limit = libc::rlimit { rlim_cur: 64, rlim_max: 64 };
+        // SAFETY: this isolated test process owns the limit and the struct is initialized.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let dir = tempfile::tempdir()?;
+        let paths: Vec<_> = (0..128).map(|i| dir.path().join(i.to_string())).collect();
+        for path in &paths { std::fs::write(path, b"first")?; }
+        // Age the files past the coarsest timestamp tick so metadata can prove a read.
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let receipt = Receipt::default();
+        let _scope = receipt.enter();
+        for path in &paths { assert_eq!(bytes(path)?.as_ref(), b"first"); }
+        assert!(receipt.valid());
+        // A decoder already holding its file should still validate by metadata.
+        struct Held(PathBuf, FileSignal, Arc<AtomicUsize>);
+        impl Query for Held {
+            type Value = Vec<u8>;
+            fn key(&self) -> &Path { &self.0 }
+            fn signal(&self) -> Option<FileSignal> { self.1.refreshed(&self.0) }
+            fn read(&self) -> io::Result<Self::Value> {
+                self.2.fetch_add(1, Ordering::Relaxed);
+                std::fs::read(&self.0)
+            }
+        }
+        let path = &paths[paths.len() - 2];
+        let held = FileSignal::held(path, Arc::new(std::fs::File::open(path)?)).unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        assert_eq!(read(Held(path.clone(), held, reads.clone()))?, b"first");
+        assert!(receipt.valid());
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        std::fs::write(paths.last().unwrap(), b"changed")?;
+        assert!(!receipt.valid());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn matching_stat_skips_the_read_and_changed_stat_verifies_content() -> io::Result<()> {
         // Advance the observation clock across the strict tick boundary without
         // sleeping or relying on the test host's timestamp resolution.
@@ -1960,7 +2005,7 @@ mod tests {
             }
             fn signal(&self) -> Option<FileSignal> {
                 let mut signal = FileSignal::open(&self.0)?;
-                signal.observed_ns = signal.version.proof_after_ns() + i128::from(self.2.load(Ordering::Relaxed));
+                signal.witness.observed_ns = signal.witness.version.proof_after_ns() + i128::from(self.2.load(Ordering::Relaxed));
                 Some(signal)
             }
         }

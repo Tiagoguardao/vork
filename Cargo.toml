@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["vendor/manifold", "vendor/ufbx", "vendor/wgpu", "vendor/wgpu-core", "vendor/wgpu-hal", "vendor/wgpu-types", "vendor/basisu_c_sys", "vendor/exr", "vendor/harfrust", "vendor/flo_curves", "vendor/opensubdiv-rs"]
 
 [workspace.package]
-version = "0.9.3"
+version = "0.9.4"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false

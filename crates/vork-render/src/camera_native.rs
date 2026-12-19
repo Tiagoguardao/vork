@@ -359,7 +359,7 @@ pub struct BufferTable {
 }
 pub const TABLES:[BufferTable;3]=[
     BufferTable {name:"camera_read_words",element:"uint",read_only:true,binding:2,resources:&["slots","draw_table","object_draws","environment_images"]},
-    BufferTable {name:"camera_write_words",element:"uint",read_only:false,binding:3,resources:&["reflection_guides","subsurface_records","evaluation_metadata","evaluation_bins","evaluation_allocator","composition_order","composition_weights"]},
+    BufferTable {name:"camera_write_words",element:"uint",read_only:false,binding:3,resources:&["reflection_guides","subsurface_records","evaluation_metadata","evaluation_bins","evaluation_allocator","composition_order","composition_weights","receiver_records"]},
     BufferTable {name:"camera_write_vectors",element:"float4",read_only:false,binding:4,resources:&["aov_values","refraction_receivers","camera_surface_transfer"]},
 ];
 /// Maximum capacity of `camera_surface_transfer` in `float4` elements (64 MiB).

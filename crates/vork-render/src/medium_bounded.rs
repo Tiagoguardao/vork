@@ -232,6 +232,7 @@ pub(super) fn install(
         None
     };
     native.world_only=finite.is_empty();
+    native.has_world=world.is_some();
     native.homogeneous=compiled.values().all(|(p,_)|p.homogeneous);
     native.finite_analytic=finite.iter().all(|name| compiled[name].0.homogeneous || scene.materials[name].program == "std/height_fog");
     native.dense_grids_only=!scene.geometry.values().any(v2::Geometry::publishes_sparse_grids) && scene.buffers.values().any(|b|b.dims.is_some()) && scene.buffers.values().all(|b|b.grid.is_none());

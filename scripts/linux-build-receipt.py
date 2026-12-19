@@ -37,10 +37,6 @@ def compiled_metadata(messages, legacy_reader=None):
     return records[0]
 
 
-def compiled_reader(messages, legacy_reader=None):
-    return compiled_metadata(messages, legacy_reader)[0]
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     requirement = parser.add_mutually_exclusive_group(required=True)

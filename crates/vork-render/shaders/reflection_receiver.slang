@@ -74,10 +74,15 @@ struct ReflectionSlots {
     bool merged;
     uint first_word;
     uint last_word;
+    // The dispatch's sample range [begin, end) inside the first and last mask
+    // words: a phase may start or stop part way through a 32-sample word.
+    uint begin;
+    uint end;
     bool baseline_pending;
     __init(StructuredBuffer<uint> slots,uint2 size,int2 selected,Frame frame,uint world_class,uint begin=0u,uint end=0xffffffffu,bool merged=true,uint packet_pixels=0u,uint first_pixel=0u) {
         this.merged=merged;
-        first_word=begin/32u;last_word=min((end==0xffffffffu ? frame.sampling.w : end)+31u,frame.sampling.w+31u)/32u;
+        this.begin=begin;this.end=min(end==0xffffffffu ? frame.sampling.w : end,frame.sampling.w);
+        first_word=begin/32u;last_word=(this.end+31u)/32u;
         this.layout=SlotLayout(size.x*size.y,frame.sampling.w,packet_pixels,first_pixel);
         this.pixel=uint(selected.y)*size.x+uint(selected.x);this.selected=selected;this.size=size;this.world_class=world_class;
         // Only opaque single-sample views omit the slot buffer. Transparent
@@ -87,6 +92,13 @@ struct ReflectionSlots {
         site=(ReflectionSite)0;distance=0.;camera=ReflectionCamera(frame);baseline_pending=false;
     }
     [mutating] bool consume_baseline() {let due=baseline_pending;baseline_pending=false;return due;}
+    // The samples of mask word `w` inside [begin, end).
+    uint sample_range_mask(uint w) {
+        var mask=0xffffffffu;
+        if (w==first_word && begin%32u!=0u) {mask&=~((1u<<(begin%32u))-1u);}
+        if (w==last_word-1u && end%32u!=0u) {mask&=(1u<<(end%32u))-1u;}
+        return mask;
+    }
     [mutating] bool next(StructuredBuffer<uint> slots,StructuredBuffer<uint> records[REG_VISIBILITY_REFLECTION_WORDS],StructuredBuffer<uint> sampling,Frame frame,out ReflectionSite receiver,out uint index) {
         receiver=(ReflectionSite)0;index=0u;
         for(uint scanned=0u;;scanned++) {
@@ -103,6 +115,7 @@ struct ReflectionSlots {
             if(word>=last_word) break;
             if(loop_exhausted(masks,last_word-first_word,REG_LOOP_SITE_REFLECTION_MASK_SCAN)) return false;
                 bits=1u;if (merged) {bits=slots[at+REG_VISIBILITY_KEY_WORDS+word];}
+                bits&=sample_range_mask(word);
                 word++;
             }
             if(dense>=(merged ? REG_VISIBILITY_SLOTS : 1u) && pool==0u) return false;
@@ -114,6 +127,9 @@ struct ReflectionSlots {
                 if(loop_invalid_index(pool-1u,slot_limit-REG_VISIBILITY_SLOTS,REG_LOOP_SITE_REFLECTION_SLOT_SCAN)) return false;
                 let entry=layout.entry(pool-1u);at=entry+1u;pool=slots[entry];
             } else {return false;}
+            // Reject uncovered slots before loading their BSDF and prior masks.
+            if (merged && last_word==first_word+1u &&
+                (slots[at+REG_VISIBILITY_KEY_WORDS+first_word]&sample_range_mask(first_word))==0u) {continue;}
             let base=layout.reflection(at,!merged);
             let payload=unpackHalf2x16ToFloat(records[5u][base]);
             if (surface_world_specular(payload.x)!=(world_class==0u) || !surface_reflection_traceable(payload)) {continue;}
@@ -126,12 +142,18 @@ struct ReflectionSlots {
             distance=asfloat(records[3u][base]);
             site.normal=decode_octahedron(unpackHalf2x16ToFloat(records[4u][base]));
             site.world_specular=world_class==0u;
+            // The slot's baseline is removed once, at its first sample. A
+            // sample of this slot before `begin` ran in an earlier phase,
+            // including one below `begin` in the first word.
             var earlier=false;
             if (merged) {
                 for(uint w=0u;w<first_word;w++) {
                     if (slots[at+REG_VISIBILITY_KEY_WORDS+w]!=0u) {earlier=true;break;}
                 }
-            }
+                if (begin%32u!=0u) {
+                    if ((slots[at+REG_VISIBILITY_KEY_WORDS+first_word]&((1u<<(begin%32u))-1u))!=0u) {earlier=true;}
+                }
+            } else {earlier=begin>0u;}
             baseline_pending=!earlier;
             word=first_word;
         }

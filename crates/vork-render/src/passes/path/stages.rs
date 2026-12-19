@@ -89,14 +89,17 @@ pub(crate) enum MetalCallables {
     None,
     Always,
     FlightOnly,
+    /// Inline propagation leaves only the candidate coverage call.
+    FlightTraversal,
 }
 
 impl MetalCallables {
-    pub(crate) const fn active(self, flight: bool) -> bool {
+    pub(crate) const fn active(self, flight: bool, full_flight_coverage: bool) -> bool {
         match self {
             Self::None => false,
             Self::Always => true,
             Self::FlightOnly => flight,
+            Self::FlightTraversal => !full_flight_coverage,
         }
     }
 }
@@ -283,7 +286,7 @@ pub(crate) const STAGES: [PathStage; 60] = [
     stage(43, "weight_miss_arrivals(DispatchRaysIndex())", Queue(QUEUE_MISS)).sensor(Sensor::Callables),
     stage(44, "measure_surface_optics(DispatchRaysIndex())", Queue(QUEUE_SURFACE)).lit(),
     stage(46, "closest_hit<Programs,true>(DispatchRaysIndex())", Queue(QUEUE_CLOSEST)).flight(Only).material_table().inline_flight()
-        .warm(2),
+        .metal_callables(MetalCallables::FlightTraversal).warm(2),
     stage(47, "propagated_shadow<Programs>(DispatchRaysIndex())", Queue(QUEUE_CONNECTION)).flight(Only).material_table().lit().warm(5),
     // Both subsurface walkers publish to the exit-surface list.
     stage(48, "walk_subsurface<StagedSubsurfaceSegments>(DispatchRaysIndex())", Queue(QUEUE_WALK)).flight(Only).walk().marker(17)
@@ -345,6 +348,14 @@ impl PathStage {
     pub(crate) fn of(mode: u32) -> &'static Self {
         INDEX.get(mode as usize).and_then(|&row| STAGES.get(row as usize))
             .unwrap_or_else(|| panic!("unknown path stage {mode}"))
+    }
+
+    pub(crate) fn flight_connection(&self) -> bool {
+        self.flight == Flight::Only && self.launch == Launch::Queue(QUEUE_CONNECTION)
+    }
+
+    pub(crate) fn thin_sheet_connection(&self) -> bool {
+        matches!(self.mode, crate::slang_forward::SURFACE_STAGE | 9)
     }
 
     /// Setup library engines in setup order.

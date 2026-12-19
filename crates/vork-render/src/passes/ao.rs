@@ -39,15 +39,6 @@ pub(super) fn default_query_budget(backend: wgpu::Backend) -> Option<u32> {
     (backend == wgpu::Backend::Metal).then_some(8192)
 }
 
-// Scale GI pilot per-group cost to a conservative beauty GI ceiling on Metal:
-// pilots trace a sparse 1-ray proposal per guide cell while beauty dispatches
-// full GI ray batches with mid-frame spatial spikes (~2.5x average). Scaling
-// observed pilot rate by 20x keeps fast scenes (M2 Pro Kitchen ~0.025 ms/g,
-// M4 Classroom ~0.038 ms/g) at full 120-group dispatches while capping heavy
-// software-RT interiors (M2 Pro Classroom >=0.08 ms/g) to <=32 groups so easy
-// ceiling rows cannot ramp above a mid-frame spike and trip macOS's watchdog (#6107).
-const METAL_GI_PILOT_TO_BEAUTY_SCALE: f64 = 20.0;
-
 fn query_budget(backend: wgpu::Backend) -> Result<(Option<u32>, bool)> {
     #[cfg(test)]
     if let Some(budget) = TEST_GI_BUDGET.with(|cap|cap.get()) { return Ok((Some(budget), true)); }
@@ -460,8 +451,16 @@ impl Resources {
                         }
                         units
                     });
-                    if !pilot && !budget_overridden && backend == wgpu::Backend::Metal {
-                        work = work.with_ceiling_hint(pilot_budget.clone(), METAL_GI_PILOT_TO_BEAUTY_SCALE);
+                    if !pilot && !budget_overridden {
+                        let last_rows = ah - (bands - 1) * band_rows;
+                        let rows = (bands - 1) * band_rows.div_ceil(8) + last_rows.div_ceil(8);
+                        let total = u64::from(aw.div_ceil(8)) * u64::from(rows) * u64::from(batches);
+                        // gi_ray.slang traces one pilot per 2x2 block and can
+                        // omit the source-origin half of its rays. Use the
+                        // largest ray-count ratio until beauty has run once.
+                        let min_pilot_rays = vork_slang::renderer_registry::REG_GI_PILOT_RAYS / 2;
+                        let cold_scale = 4. * f64::from(max_batch_rays) / f64::from(min_pilot_rays);
+                        work = work.with_ceiling_hint(pilot_budget.clone(), cold_scale, total);
                     }
                     recorder.compute_raster(crate::graph::Pass::Ao, label, span, work);
                 } else {

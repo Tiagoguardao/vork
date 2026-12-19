@@ -537,7 +537,7 @@ impl CaptureView {
                         {
                             encoder.copy_buffer_to_buffer(raw, 0, &view.post.accumulation, 0, raw.size());
                         }
-                        crate::graph::encode_view(encoder, view, step, renderer, segments, None)?;
+                        crate::graph::encode_view(encoder, view, step, renderer, segments)?;
                     }
                 }
             }

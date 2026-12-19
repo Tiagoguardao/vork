@@ -139,24 +139,6 @@ pub fn radians(deg: f64) -> f64 {
     deg * (PI / 180.0)
 }
 
-/// sRGB-encoded 0..1 to linear light.
-pub fn srgb_to_linear(v: f64) -> f64 {
-    if v <= 0.04045 {
-        v / 12.92
-    } else {
-        pow((v + 0.055) / 1.055, 2.4)
-    }
-}
-
-/// Linear light to sRGB-encoded 0..1.
-pub fn linear_to_srgb(v: f64) -> f64 {
-    if v <= 0.003_130_8 {
-        v * 12.92
-    } else {
-        1.055 * pow(v, 1.0 / 2.4) - 0.055
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,9 +170,5 @@ mod tests {
         assert_eq!(exp(0.0), 1.0);
         assert_eq!(ln(1.0), 0.0);
         assert!(close(exp2(3.0), 8.0, 1e-15));
-        for v in 0..=255 {
-            let e = v as f64 / 255.0;
-            assert!((linear_to_srgb(srgb_to_linear(e)) - e).abs() < 1e-12);
-        }
     }
 }

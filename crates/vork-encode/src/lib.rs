@@ -970,10 +970,7 @@ impl Encoder {
         buffer.map_async(wgpu::MapMode::Read, .., move |r| {
             let _ = tx.send(r);
         });
-        self.gpu.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission.clone()),
-            timeout: None,
-        })?;
+        self.health.wait(&self.gpu.device, &self.gpu.queue, submission.clone())?;
         rx.recv()??;
         let result = (|| -> Result<()> {
             let view = buffer.get_mapped_range(..);

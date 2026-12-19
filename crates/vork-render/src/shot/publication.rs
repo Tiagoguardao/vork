@@ -156,7 +156,7 @@ mod tests {
                  environment_install_ms material_bind_ms asset_decode_ms texture_upload_ms texture_cache_hits device_stages_ms
                  geometry_vertex_bytes frames_in_flight transient_bytes gpu_timing_readback png_workers simulation_ms take_load_ms
                  shader_creation install_stages_ms frame_redos frame_redo_ms deferred_variants
-                 vm_native_fallback_count vm_native_fallbacks invalid_pixel_count"
+                 invalid_pixel_count"
             });
             let rows = meta["frames"].as_array().unwrap();
             assert_eq!(rows.len(), 1);

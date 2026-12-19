@@ -16,7 +16,7 @@ import tempfile
 import zlib
 from pathlib import Path
 
-from shader_bundle import NATIVE, validate_seed, write_pipeline_seeds
+from shader_bundle import NATIVE, validate_seed, warm_release_seed, write_pipeline_seeds
 
 INVALID_ARCHIVE_EXIT = 65
 
@@ -67,18 +67,10 @@ def bake(binary, scene, *, setup_only=False, output=None, smoke_output=None):
                           ("CUDA_CACHE_PATH", root / "cuda"), ("__GL_SHADER_DISK_CACHE_PATH", root / "nv")]:
             path.mkdir()
             env[key] = str(path)
-        # Supervised desktop setup can report partial warmup as success.
-        warmup = [executable, "setup", "--warmup-worker"]
-        if sys.platform == "linux":
-            warmup.append("--record-seed-coverage")
-        subprocess.run(warmup, env=env, check=True)
+        warm_release_seed(executable, env)
         if not setup_only:
             _render_smoke(executable, scene, root / "pictures", env)
         if require_pair:
-            # Plain Vulkan setup omits the medium first-output family to fit
-            # the desktop deadline. Let the renderer warm the full catalogue.
-            subprocess.run([executable, "setup", "--warmup-worker",
-                            "--medium-first-outputs"], env=env, check=True)
             # Use the final executable and exactly the seed bytes that will be
             # published. A fresh writable cache makes local fallback impossible.
             snapshot = stage / "shaders/pipeline-seeds"

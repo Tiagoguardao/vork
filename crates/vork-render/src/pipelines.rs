@@ -1722,7 +1722,7 @@ impl Compiler {
     /// Publish an optional pipeline through the same retained slot for every install.
     pub(crate) fn install_variant<P:Clone+Send+Sync+'static>(&self,mode:&VariantCompile,slot:std::sync::Arc<OnceLock<P>>,fallback:Option<P>,build:impl FnOnce(&Compiler)->Result<P>+Send+'static)->Result<Drawn<P>> {
         if slot.get().is_some() {
-            return Ok(Drawn { variant: slot, fallback: None, deferred: false, provisional: false, outcome: None, after_submit: None, kept_fallback: None });
+            return Ok(Drawn { variant: slot, fallback: None, deferred: false, provisional: false, outcome: None, after_submit: None });
         }
         if let (true,Some(pipeline))=(mode.fallback(),&fallback) {return Ok(Drawn::inline(pipeline.clone()));}
         let deferred=fallback.is_some();
@@ -1735,7 +1735,7 @@ impl Compiler {
             try_init(&slot,||build(self))?;
             None
         };
-        Ok(Drawn {variant:slot,fallback,deferred, provisional: false, outcome, after_submit:None, kept_fallback: None})
+        Ok(Drawn {variant:slot,fallback,deferred, provisional: false, outcome, after_submit:None})
     }
     /// Publish a provisional fallback (or `None` for optional secondary passes
     /// like GI, reflections, or occupancy) while compiling the real pipeline on
@@ -1748,12 +1748,12 @@ impl Compiler {
         build: impl FnOnce(&Compiler) -> Result<P> + Send + 'static,
     ) -> Result<Drawn<P>> {
         if slot.get().is_some() {
-            return Ok(Drawn { variant: slot, fallback: None, deferred: false, provisional: false, outcome: None, after_submit: None, kept_fallback: None });
+            return Ok(Drawn { variant: slot, fallback: None, deferred: false, provisional: false, outcome: None, after_submit: None });
         }
         let (worker, target) = (self.clone(), slot.clone());
         let outcome = std::sync::Arc::new(OnceLock::new());
         self.spawn_variant_outcome(mode.clone(), Some(outcome.clone()), move || try_init(&target, || build(&worker)).map(drop));
-        Ok(Drawn { variant: slot, fallback, deferred: true, provisional: true, outcome: Some(outcome), after_submit: None, kept_fallback: None })
+        Ok(Drawn { variant: slot, fallback, deferred: true, provisional: true, outcome: Some(outcome), after_submit: None })
     }
     /// A render pipeline whose descriptor names no cache, created through the persistent one.
     pub(crate) fn render_cached(&self, descriptor: &wgpu::RenderPipelineDescriptor<'_>) -> wgpu::RenderPipeline {
@@ -3218,11 +3218,10 @@ pub(crate) struct Drawn<P = wgpu::RenderPipeline> {
     provisional: bool,
     outcome: Option<VariantOutcome>,
     after_submit: Option<std::sync::Arc<Mutex<AfterSubmitState>>>,
-    kept_fallback: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 impl<P> Drawn<P> {
     pub(crate) fn inline(pipeline:P)->Self {
-        Self {variant:std::sync::Arc::new(OnceLock::from(pipeline)),fallback:None,deferred:false, provisional:false, outcome:None, after_submit:None, kept_fallback: None}
+        Self {variant:std::sync::Arc::new(OnceLock::from(pipeline)),fallback:None,deferred:false, provisional:false, outcome:None, after_submit:None}
     }
     pub(crate) fn after_first_submit(
         fallback: P,
@@ -3234,7 +3233,6 @@ impl<P> Drawn<P> {
     where P: Clone + Send + Sync + 'static {
         let variant = std::sync::Arc::new(OnceLock::new());
         let outcome = std::sync::Arc::new(OnceLock::new());
-        let kept_fallback = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let target = std::sync::Arc::downgrade(&variant);
         let cancel_target = target.clone();
         let cancel = VariantCancel(std::sync::Arc::new(move || cancel_target.strong_count() == 0));
@@ -3245,10 +3243,8 @@ impl<P> Drawn<P> {
         let compiler_inputs = crate::programs::session_inputs::current();
         let compiler = compiler.clone();
         let job_outcome = outcome.clone();
-        let job_kept = kept_fallback.clone();
         let keep_target = target.clone();
         let keep_outcome = outcome.clone();
-        let keep_flag = kept_fallback.clone();
         let job_cancel = cancel.clone();
         let job = Box::new(move |permit| {
             let worker = compiler.clone();
@@ -3273,7 +3269,6 @@ impl<P> Drawn<P> {
                         }
                         Err(error) if is_variant_cancelled(&error) => {
                             if let Some(target) = target.upgrade() {
-                                job_kept.store(true, std::sync::atomic::Ordering::Release);
                                 let _ = target.set(generic);
                             }
                             Ok(())
@@ -3281,7 +3276,6 @@ impl<P> Drawn<P> {
                         Err(error) => {
                             diagnostic!("path stage {mode} specialization failed (kept generic pipeline): {error:#}");
                             if let Some(target) = target.upgrade() {
-                                job_kept.store(true, std::sync::atomic::Ordering::Release);
                                 let _ = target.set(generic);
                             }
                             Err(error.context(format!("path stage {mode} specialization")))
@@ -3291,7 +3285,6 @@ impl<P> Drawn<P> {
             );
         });
         let keep_generic = Box::new(move || {
-            keep_flag.store(true, std::sync::atomic::Ordering::Release);
             if let Some(target) = keep_target.upgrade() {
                 let _ = target.set(keep_generic_fallback);
             }
@@ -3306,8 +3299,7 @@ impl<P> Drawn<P> {
                     start: job,
                     keep_generic,
                 },
-            }))),
-            kept_fallback: Some(kept_fallback) }
+            }))) }
     }
     pub(crate) fn submitted(&self) where P: Clone {
         if let Some(pending) = &self.after_submit {
@@ -3329,14 +3321,6 @@ impl<P> Drawn<P> {
     }
     pub(crate) fn current(&self, prefer_variant:bool) -> &P {
         if prefer_variant || self.provisional {self.variant.get().or(self.fallback.as_ref())} else {self.fallback.as_ref().or(self.variant.get())}.expect("installed variant or fallback")
-    }
-    /// Whether `current(prefer_variant)` selects the fallback executable rather
-    /// than a newly specialized variant. Remains `true` if background compilation
-    /// kept the fallback after an error or memory-admission refusal.
-    pub(crate) fn uses_fallback(&self, prefer_variant: bool) -> bool {
-        self.fallback.is_some()
-            && (!((prefer_variant || self.provisional) && self.variant.get().is_some())
-                || self.kept_fallback.as_ref().is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire)))
     }
     pub(crate) fn try_current(&self, prefer_variant: bool) -> Option<&P> {
         if prefer_variant || self.provisional { self.variant.get().or(self.fallback.as_ref()) } else { self.fallback.as_ref().or(self.variant.get()) }
@@ -5843,33 +5827,25 @@ mod stage_limit_tests {
         let inline = Drawn::inline(10u32);
         assert!(inline.ready());
         assert!(!inline.pending_after_submit());
-        assert!(!inline.uses_fallback(false));
-        assert!(!inline.uses_fallback(true));
 
         let ok = Drawn::after_first_submit(1u32, &compiler, 58, 1024, |_, _, _| Ok(2u32));
         assert!(!ok.ready());
         assert!(ok.pending_after_submit());
-        assert!(ok.uses_fallback(false));
-        assert!(ok.uses_fallback(true));
         assert_eq!(*ok.current(true), 1u32);
         ok.submitted();
         assert!(!ok.pending_after_submit());
         compiler.settle()?;
         assert!(ok.ready());
         assert!(!ok.pending_after_submit());
-        assert!(ok.uses_fallback(false));
-        assert!(!ok.uses_fallback(true));
         assert_eq!(*ok.current(false), 1u32);
         assert_eq!(*ok.current(true), 2u32);
 
-        // Admission refusal (KeepGeneric) must keep uses_fallback() true without recording an error.
+        // Admission refusal (KeepGeneric) keeps the generic pipeline without recording an error.
         let refused = Drawn::after_first_submit(4u32, &compiler, 58, u64::MAX, |_, _, _| Ok(99u32));
         refused.submitted();
         compiler.settle()?;
         refused.check()?;
         assert!(refused.ready());
-        assert!(refused.uses_fallback(false));
-        assert!(refused.uses_fallback(true));
         assert_eq!(*refused.current(true), 4u32);
 
         // Dropping the Drawn cancels an in-flight background specialization cooperatively.
@@ -5931,9 +5907,7 @@ mod stage_limit_tests {
         assert!(!cancelled_ran.load(std::sync::atomic::Ordering::Acquire), "dropped queued stage must not run");
         assert!(third.ready() && *third.current(true) == 31u32, "queued stage must chain after blockers finish");
 
-        // Non-cancellation build failure must keep uses_fallback() true so fallback dispatch
-        // descriptors stay paired with the fallback executable, AND surface the error through
-        // both Drawn::check() and Compiler::settle().
+        // A build failure must surface through both Drawn::check() and Compiler::settle().
         let failing_compiler = Compiler::new(
             &device,
             None,
@@ -5960,8 +5934,6 @@ mod stage_limit_tests {
             "unexpected check error: {check_err:#}"
         );
         assert!(failed.ready());
-        assert!(failed.uses_fallback(false));
-        assert!(failed.uses_fallback(true));
         assert_eq!(*failed.current(true), 3u32);
 
         // A real (non-cancellation) build failure after the Drawn is dropped must still
@@ -6073,8 +6045,8 @@ mod stage_limit_tests {
         compiler_a.settle()?;
 
         assert!(!cancelled_ran.load(std::sync::atomic::Ordering::Acquire));
-        assert!(from_b.ready() && !from_b.uses_fallback(true) && *from_b.current(true) == 31u32);
-        assert!(too_large_b.ready() && too_large_b.uses_fallback(true) && *too_large_b.current(true) == 40u32);
+        assert!(from_b.ready() && *from_b.current(true) == 31u32);
+        assert!(too_large_b.ready() && *too_large_b.current(true) == 40u32);
         Ok(())
     }
 
@@ -6136,7 +6108,7 @@ mod stage_limit_tests {
             compiler_b.settle()?;
             for (drawn, expected) in deferred {
                 assert!(
-                    drawn.ready() && !drawn.uses_fallback(true) && *drawn.current(true) == expected,
+                    drawn.ready() && *drawn.current(true) == expected,
                     "round {round}: deferred specialization lost wakeup during concurrent retirement"
                 );
             }

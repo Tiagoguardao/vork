@@ -51,6 +51,14 @@ pub struct DeviceHealth {
 }
 
 impl DeviceHealth {
+    pub(crate) fn wait(&self, device: &wgpu::Device, queue: &wgpu::Queue, target: wgpu::SubmissionIndex) -> anyhow::Result<()> {
+        vork_gpu_wait::wait(device, Some(target), None, None, || self.check(),
+            |_| Ok(queue.submit([])), |error| {
+                self.observe_poll(&error);
+                self.check().err().unwrap_or_else(|| error.into())
+            }).map(|_| ())
+    }
+
     pub fn new(session: SessionLoss) -> Self {
         Self {
             session,

@@ -296,7 +296,7 @@ pub(super) fn decode_error(bytes: &[u8], original: serde_json::Error) -> anyhow:
         }
         // The walker expects shared fields on the parent (see inspect).
         let schema = super::schema::full_schema().to_value();
-        if let Err(error) = inspect(&value, &schema, &schema, "scene", "field") {
+        if let Err(error) = inspect(&value, &schema, &schema, "scene") {
             return error;
         }
     }
@@ -331,7 +331,7 @@ pub(super) fn profile_error(bytes: &[u8], original: serde_json::Error) -> anyhow
         }
         value.sort_all_objects();
         let schema = super::schema::authored_schema().to_value();
-        if let Err(error) = inspect(&value, &schema["$defs"]["Profile"], &schema, "profile", "field") {
+        if let Err(error) = inspect(&value, &schema["$defs"]["Profile"], &schema, "profile") {
             return error;
         }
     }
@@ -377,13 +377,7 @@ fn short_dims(value: &Value) -> Option<[u64; 3]> {
     padded[..sizes.len()].copy_from_slice(&sizes);
     Some(padded)
 }
-/// Inspect a JSON options object against its Rust-derived JSON Schema,
-/// naming unknown keys with `field_kind` (for example `"smoke option"`).
-pub fn inspect_options(value: &Value, schema: &Value, path: &str, field_kind: &str) -> Result<()> {
-    inspect(value, schema, schema, path, field_kind)
-}
-
-fn inspect(value: &Value, schema: &Value, root: &Value, path: &str, field_kind: &str) -> Result<()> {
+fn inspect(value: &Value, schema: &Value, root: &Value, path: &str) -> Result<()> {
     let schema = resolve(schema, root);
     if schema.get("x-clock").and_then(Value::as_bool)==Some(true) {
         // Output rates cross the i64 ABI; authored clocks retain arbitrary precision.
@@ -470,7 +464,7 @@ fn inspect(value: &Value, schema: &Value, root: &Value, path: &str, field_kind: 
                     });
                     if !open && !nested && !fields.is_empty() {
                         if let Some(key) = object.keys().find(|key| !fields.contains(key.as_str())) {
-                            bail!("{path}: {}", unknown(field_kind, key, fields.iter().copied()));
+                            bail!("{path}: {}", unknown("field", key, fields.iter().copied()));
                         }
                     }
                 }
@@ -484,7 +478,7 @@ fn inspect(value: &Value, schema: &Value, root: &Value, path: &str, field_kind: 
                 });
                 let mut first_error = None;
                 for branch in candidates {
-                    match inspect(value, branch, root, path, field_kind) {
+                    match inspect(value, branch, root, path) {
                         Ok(()) => return Ok(()),
                         Err(error) if first_error.is_none() => first_error = Some(error),
                         Err(_) => {}
@@ -511,12 +505,12 @@ fn inspect(value: &Value, schema: &Value, root: &Value, path: &str, field_kind: 
                     errors.push(anyhow::anyhow!("{field_path}: {}", crate::migration::message("node.time.pitch", &[])));
                     let mut clock = value.clone();
                     clock.as_object_mut().unwrap().remove("pitch");
-                    errors.extend(inspect(&clock, field, root, &field_path, field_kind).err());
+                    errors.extend(inspect(&clock, field, root, &field_path).err());
                 } else {
-                    errors.extend(inspect(value, field, root, &field_path, field_kind).err());
+                    errors.extend(inspect(value, field, root, &field_path).err());
                 }
             } else if let Some(additional) = additional {
-                errors.extend(inspect(value, additional, root, &format!("{path}.{name}"), field_kind).err());
+                errors.extend(inspect(value, additional, root, &format!("{path}.{name}")).err());
             } else if !properties.is_empty()
                 || schema.get("additionalProperties") == Some(&Value::Bool(false))
             {
@@ -524,25 +518,25 @@ fn inspect(value: &Value, schema: &Value, root: &Value, path: &str, field_kind: 
                     let owners: Vec<_> = branches.iter().filter(|b| b["properties"].get(name).is_some())
                         .filter_map(|b| b.pointer("/properties/type/const").and_then(Value::as_str)).collect();
                     if !owners.is_empty() {
-                        errors.push(anyhow::anyhow!("{path}: unknown {field_kind} {name:?}; {name} belongs to type {}", owners.join(" or ")));
+                        errors.push(anyhow::anyhow!("{path}: unknown field {name:?}; {name} belongs to type {}", owners.join(" or ")));
                         continue;
                     }
                 }
                 errors.push(anyhow::anyhow!(
                     "{path}: {}",
-                    unknown(field_kind, name, properties.keys().copied())
+                    unknown("field", name, properties.keys().copied())
                 ));
             }
         }
     }
     if let (Some(array), Some(items)) = (value.as_array(), schema.get("prefixItems").and_then(Value::as_array)) {
         for (i, (value, item)) in array.iter().zip(items).enumerate() {
-            errors.extend(inspect(value, item, root, &format!("{path}[{i}]"), field_kind).err());
+            errors.extend(inspect(value, item, root, &format!("{path}[{i}]")).err());
         }
     }
     if let (Some(array), Some(items)) = (value.as_array(), schema.get("items")) {
         for (i, value) in array.iter().enumerate() {
-            errors.extend(inspect(value, items, root, &format!("{path}[{i}]"), field_kind).err());
+            errors.extend(inspect(value, items, root, &format!("{path}[{i}]")).err());
         }
     }
     joined(errors)

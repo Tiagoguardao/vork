@@ -675,6 +675,14 @@ def read_render_seed_archive(archive, *, staging=None):
     return sorted(members)
 
 
+def warm_release_seed(binary, env):
+    """Run the unsupervised donor catalogue for every release seed producer."""
+    command = [binary, "setup", "--warmup-worker"]
+    if sys.platform in ("linux", "win32"):
+        command.append("--record-seed-coverage")
+    subprocess.run(command, env=env, check=True)
+
+
 def write_pipeline_seeds(binary, cache, directory, *, include_portable=True, require_pair=False, allow_partial=False):
     path_blobs = sorted(cache.glob(f'*.queued-path{BLOB_SUFFIX}'))
     if len(path_blobs) > 1:

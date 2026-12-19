@@ -993,7 +993,7 @@ impl HostPicture {
             texture,
             size.width,
             size.height,
-            crate::readback::READBACK_POLL_TIMEOUT_RETRIES,
+            crate::readback::TRANSFER_TIMEOUT,
             staging.min(device.limits().max_buffer_size),
         )?;
         if crate::prof::on() {
@@ -1060,10 +1060,9 @@ impl HostPicture {
             // Flush each band before acquiring its successor's staging memory.
             let submission = engine.gpu.queue.submit([]);
             crate::scratch::count("publication.transfer_submit");
-            crate::readback::poll_until_complete_with_budget(
-                &engine.gpu.device,
-                Some(submission),
-                crate::readback::READBACK_POLL_TIMEOUT_RETRIES,
+            moda_text_draw::device::wait_for_transfer(
+                &engine.gpu.device, &engine.gpu.queue,
+                Some(submission), Some(crate::readback::TRANSFER_TIMEOUT),
             )?;
         }
         Ok(texture)

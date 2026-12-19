@@ -315,7 +315,7 @@ impl vork_inputs::Query for FileViews {
     type Value = std::sync::Arc<FileSpans>;
     fn key(&self) -> &std::path::Path { &self.key }
     fn signal(&self) -> Option<vork_inputs::FileSignal> { vork_inputs::FileSignal::open(&self.path) }
-    fn unchanged(&self, signal: &vork_inputs::FileSignal, _: &Self::Value) -> bool { signal.current(&self.path) }
+    fn unchanged(&self, signal: &vork_inputs::FileWitness, _: &Self::Value) -> bool { signal.current(&self.path) }
     fn read(&self) -> std::io::Result<Self::Value> {
         let mut file = vork_inputs::open_regular_file(&self.path)?;
         let size = file.metadata()?.len();

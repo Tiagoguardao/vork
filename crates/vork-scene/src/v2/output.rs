@@ -270,6 +270,19 @@ impl std::str::FromStr for OutputDestination {
 mod tests {
     use super::*;
     #[test]
+    fn srgb_f64_transfer_curves() {
+        // Check each direction independently on both sides of the linear segment.
+        for (encoded, linear) in [(0.01292, 0.001), (0.5, 0.21404114048223255)] {
+            assert!((srgb_to_linear_f64(encoded) - linear).abs() < 1e-12);
+            assert!((linear_to_srgb_f64(linear) - encoded).abs() < 1e-12);
+        }
+        for code in 0..=255 {
+            let encoded = f64::from(code) / 255.0;
+            assert!((linear_to_srgb_f64(srgb_to_linear_f64(encoded)) - encoded).abs() < 1e-12);
+        }
+    }
+
+    #[test]
     fn primaries_conversion_matches_the_pinned_ocio_configuration() {
         use WorkingColorSpace as S;
         let value = glam::Vec3::new(2., -0.25, 0.5);

@@ -794,9 +794,6 @@ registry! {
     REFRACTION_WALK_STEPS: u32 => u32, "REG_REFRACTION_WALK_STEPS" = 4096;
     LOOP_SITE_REFRACTION_WALK: u32 => u32, "REG_LOOP_SITE_REFRACTION_WALK" = 3;
     LOOP_SITE_FIELD_MARCH: u32 => u32, "REG_LOOP_SITE_FIELD_MARCH" = 4;
-    /// Maximum dynamic instruction count permitted per surface material VM invocation.
-    VM_STEP_LIMIT: u32 => u32, "REG_VM_STEP_LIMIT" = 131072;
-    LOOP_SITE_MATERIAL_VM: u32 => u32, "REG_LOOP_SITE_MATERIAL_VM" = 115;
     // GPU ABI: words per texture tap in the material word buffer (table word, flags, a 2x2
     // UV matrix and offset). Matches REG_MATERIAL_TAP_WORDS.
     MATERIAL_TAP_WORDS: usize => u32, "REG_MATERIAL_TAP_WORDS" = 9;
@@ -1223,8 +1220,6 @@ pub const LOOP_SITES: &[LoopSite] = &[
     // Each visit that does not return advances one axis one way through cells -1..dims-1.
     LoopSite { site: LOOP_SITE_FIELD_MARCH, name: "implicit field grid march (implicit_grid.slang)",
         limit: LoopLimit::Installed("the grid's cells along x, y and z plus 2 visits"), fix: "report it with the scene: a valid field march cannot reach this limit" },
-    LoopSite { site: LOOP_SITE_MATERIAL_VM, name: "surface material bytecode VM (material_vm.slang)",
-        limit: LoopLimit::Fixed(VM_STEP_LIMIT), fix: "evaluate the material natively or reduce dynamic loop iterations in the surface shader" },
 ];
 /// The refusal for an exhausted loop site read back from LOOP_SITE_WORD.
 pub fn loop_exhausted_message(site: u32) -> String {

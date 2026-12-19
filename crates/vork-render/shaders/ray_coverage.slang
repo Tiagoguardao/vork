@@ -63,7 +63,7 @@ public float candidate_coverage<P:IProgram,G:IHitGeometry,V:IVariant=Unspecializ
             let tri=hit_triangle<G>(g,hit.instance_index,hit.primitive_index,hit.instance_custom_data,world_to_object);
             let v=triangle_varying(tri,hit.primitive_index,hit.barycentrics);
             alpha=authored_base_opacity(r,v.COLOR_0.a);
-#elif defined(VORK_STAGED_CAMERA) && !defined(VORK_PROGRAM_TRACE) && !defined(VORK_DIRECT_COVERAGE) && !defined(VORK_VM_MATERIALS)
+#elif defined(VORK_STAGED_CAMERA) && !defined(VORK_PROGRAM_TRACE) && !defined(VORK_DIRECT_COVERAGE)
             let h=hit_surface<Unspecialized,NoPrograms,G>(g,hit.instance_index,hit.primitive_index,hit.instance_custom_data,world_to_object,hit.barycentrics,direction,pixel,Lobe(0u,0.));
             alpha=h.s.closure.geometry_opacity;
 #else

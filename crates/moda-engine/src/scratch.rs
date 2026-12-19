@@ -1049,7 +1049,7 @@ impl ScratchPool {
                 drained = true;
             } else if let Some(index) = oldest.filter(|_| submitted != 0 && working.saturating_add(submitted) > room) {
                 let _wait = crate::prof::span("fx.capture_allocation_wait");
-                if moda_text_draw::device::wait(device, Some(index)).is_err() {
+                if moda_text_draw::device::wait_for_transfer(device, queue, Some(index), None).is_err() {
                     return (available, drained);
                 }
             } else { return (available, drained); }

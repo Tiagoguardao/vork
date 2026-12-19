@@ -121,18 +121,16 @@ pub(super) struct Surface {
 // CUDA import is dropped before this exported Vulkan payload. At teardown,
 // wait for any signals queued before an error interrupted native submission.
 struct Timeline {
-    health: crate::gpu_memory::DeviceHealth,
+    loss: gpu_memory::SessionLoss,
     semaphore: vk::Semaphore,
     raw_device: ash::Device,
     device: wgpu::Device,
+    queue: wgpu::Queue,
+    last_signal: Option<wgpu::SubmissionIndex>,
 }
 impl Drop for Timeline {
     fn drop(&mut self) {
-        if self.health.session.is_lost() { return; }
-        if let Err(error) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
-            self.health.observe_poll(&error);
-            return;
-        }
+        if self.loss.is_lost() || self.last_signal.is_some() { return; }
         unsafe {
             self.raw_device.destroy_semaphore(self.semaphore, None);
         }
@@ -194,9 +192,13 @@ impl Session {
             })
         };
         health.check()?;
-        gpu.queue.submit([initialize.finish()]);
-        health.api(gpu.device.poll(wgpu::PollType::wait_indefinitely()))?;
-        health.check()?;
+        let target = gpu.queue.submit([initialize.finish()]);
+        if let Err(error) = health.wait(&gpu.device, &gpu.queue, target) {
+            // The fill uses a raw handle, so wgpu cannot track its allocation.
+            // A failed probe need not mean that the original work has retired.
+            gpu.queue.on_submitted_work_done(move || drop(allocation));
+            return Err(error);
+        }
         let fd = allocation.export_opaque_fd(&hal, &health)?;
         let mut error = 0;
         // CUDA consumes fd, including on failure. Native initialization owns its cleanup.
@@ -239,10 +241,12 @@ impl Session {
                 )
             })?;
             let signal = Timeline {
-                health: health.clone(),
+                loss: health.session.clone(),
                 semaphore,
                 raw_device: device.clone(),
                 device: gpu.device.clone(),
+                queue: gpu.queue.clone(),
+                last_signal: None,
             };
             let api = external_semaphore_fd::Device::new(instance, device);
             let fd = health.api(unsafe {
@@ -397,6 +401,7 @@ impl Session {
         let mut release = gpu.device.create_command_encoder(&Default::default());
         self.ownership(&mut release, true, slot);
         commands.push(release.finish());
+        self.health.check()?;
         // Canvas workers may submit on this queue concurrently. Reserve the signal
         // for this thread's copy, so another producer cannot release the slot early.
         if let Some(sync) = &self.sync {
@@ -404,13 +409,12 @@ impl Session {
                 unsafe { gpu.queue.as_hal::<Vulkan>() }.context("Vulkan queue unavailable")?;
             queue.add_thread_signal_semaphore(sync.semaphore, Some(index + 1));
         }
-        self.health.check()?;
         let submission = gpu.queue.submit(commands);
-        if self.sync.is_none() {
-            self.health.api(gpu.device.poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: None,
-            }))?;
+        if let Some(sync) = &mut self.sync {
+            // Record before native push can fail, while keeping handoff asynchronous.
+            sync.last_signal = Some(submission);
+        } else {
+            self.health.wait(&gpu.device, &gpu.queue, submission)?;
         }
         self.copy_wait_ms += copy_start.elapsed().as_secs_f64() * 1000.;
         surface.external = true;
@@ -435,6 +439,18 @@ impl Session {
         self.next = index + 1;
         Ok(())
     }
+    // CUDA can be waiting for the final Vulkan copy while the drain worker is
+    // blocked inside NVENC. Probe before joining it, including on early return.
+    fn retire_signals(&mut self) -> Result<()> {
+        if let Some(sync) = &mut self.sync
+            && let Some(target) = &sync.last_signal
+        {
+            self.health.wait(&sync.device, &sync.queue, target.clone())?;
+            sync.last_signal = None;
+        }
+        Ok(())
+    }
+
     pub(super) fn release(&mut self, index: u64, surface: &mut Surface) -> Result<()> {
         let slot = surface.slot;
         ensure!(
@@ -442,7 +458,17 @@ impl Session {
             "NVENC entry released out of ring order"
         );
         if surface.busy {
-            let completed = self.drained.recv().context("NVENC drain worker stopped")?;
+            // Preserve overlap on the normal path. A full ring may otherwise
+            // block before finish gets a chance to detect a stalled copy.
+            use std::sync::mpsc::RecvTimeoutError;
+            let completed = match self.drained.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(slot) => slot,
+                Err(RecvTimeoutError::Timeout) => {
+                    self.retire_signals()?;
+                    self.drained.recv().context("NVENC drain worker stopped")?
+                }
+                Err(error) => return Err(error).context("NVENC drain worker stopped"),
+            };
             ensure!(completed == slot, "NVENC slot completion out of order");
             surface.busy = false;
         }
@@ -450,6 +476,7 @@ impl Session {
     }
     pub(super) fn finish(&mut self, diagnostics: bool) -> Result<()> {
         drop(self.drain_jobs.take());
+        self.retire_signals()?;
         if let Some(worker) = self.drain_thread.take() {
             self.mux_write_ms = worker
                 .join()
@@ -476,6 +503,9 @@ impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.child.kill();
         drop(self.drain_jobs.take());
+        // Only terminal loss forbids native cleanup. A recoverable fence OOM
+        // invalidates the logical device but the session must release its ring.
+        let _ = self.retire_signals();
         if self.health.session.is_lost() {
             // The bitstream thread may be in the driver and still owns these inputs.
             std::mem::forget(self.native.clone());

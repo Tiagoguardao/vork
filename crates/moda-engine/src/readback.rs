@@ -32,7 +32,7 @@ pub fn read_texture_rgba16f(
         texture,
         width,
         height,
-        READBACK_POLL_TIMEOUT_RETRIES,
+        TRANSFER_TIMEOUT,
         device.limits().max_buffer_size,
     )?;
     Ok(bytes
@@ -104,45 +104,13 @@ fn assemble_band(
     }
 }
 
-/// How many extra `wait_indefinitely` polls to issue after a `PollError::Timeout`
-/// before giving up. A timeout here is NOT device loss (`device::is_device_lost_error`
-/// docs) — it is the platform GPU watchdog interrupting a long fence wait on a
-/// slow frame (mobile Vulkan first-render shader compile / heavy draw). The
-/// submitted work keeps running; re-polling waits for it again, so a handful of
-/// retries lets a legitimately slow render settle instead of surfacing as
-/// a user-facing "renderer failed during readback" load error. Bounded (never
-/// infinite) so a genuinely wedged submission still fails eventually.
-pub(crate) const READBACK_POLL_TIMEOUT_RETRIES: u32 = 8;
-
-/// Budget for the FIRST readback after device creation. A cold first render on
-/// real mobile hardware compiles every pipeline it touches inside the fence
-/// wait, and on drivers whose watchdog interrupts that wait with `VK_TIMEOUT`
-/// (rather than letting `wait_indefinitely` run to a `u64::MAX` fence wait), the
-/// steady-state budget can be exhausted before the compile settles — surfacing
-/// as a spurious "failed to load canvas" that succeeds on a (now-warm) retry.
-/// The first readback gets a larger ceiling so the cold compile completes;
-/// every subsequent readback drops back to the steady-state budget so a
-/// genuinely wedged submission still surfaces promptly. Still bounded.
+/// A transfer includes all earlier queued work. Cold standalone tests
+/// allow three times the steady budget for first-use pipeline compilation.
+pub(crate) const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 #[cfg(test)]
-pub(crate) const READBACK_POLL_TIMEOUT_RETRIES_FIRST: u32 = 24;
+pub(crate) const FIRST_TRANSFER_TIMEOUT: std::time::Duration = TRANSFER_TIMEOUT.saturating_mul(3);
 
-/// Maximum time a hosted transfer can wait for its fence, including earlier
-/// queued work. The host sends device-loss probes throughout this window.
-pub(crate) const HOSTED_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Hosted transfers use a wall-clock deadline. Standalone waits retry watchdog interruptions.
-/// The first cold readback passes `READBACK_POLL_TIMEOUT_RETRIES_FIRST`;
-/// steady state passes [`READBACK_POLL_TIMEOUT_RETRIES`].
-pub(crate) fn poll_until_complete_with_budget(
-    device: &wgpu::Device, submission: Option<wgpu::SubmissionIndex>, retries: u32,
-) -> Result<()> {
-    moda_text_draw::device::wait_with_retries(device, submission, retries, Some(HOSTED_TRANSFER_TIMEOUT))
-}
-
-/// Copy `texture` (rgba8unorm or bgra8unorm, sample_count 1) into a mappable
-/// buffer and return tightly-packed CANONICAL RGBA bytes — a bgra8unorm
-/// texture is swizzled on the way out. Uses the steady-state
-/// readback poll budget.
+/// Copy an RGBA or BGRA texture to canonical RGBA bytes.
 pub fn read_texture_rgba(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -156,20 +124,20 @@ pub fn read_texture_rgba(
         texture,
         width,
         height,
-        READBACK_POLL_TIMEOUT_RETRIES,
+        TRANSFER_TIMEOUT,
     )
 }
 
-/// As [`read_texture_rgba`] but with an explicit timeout-retry budget for the
+/// As [`read_texture_rgba`] but with an explicit completion budget for the
 /// map-completion poll (the cold first readback passes the larger first-render
-/// budget; see `READBACK_POLL_TIMEOUT_RETRIES_FIRST`).
+/// budget; see `FIRST_TRANSFER_TIMEOUT`).
 pub(crate) fn read_texture_rgba_with_budget(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
     width: u32,
     height: u32,
-    poll_retries: u32,
+    timeout: std::time::Duration,
 ) -> Result<Vec<u8>> {
     read_texture_rgba_staged(
         device,
@@ -177,7 +145,7 @@ pub(crate) fn read_texture_rgba_with_budget(
         texture,
         width,
         height,
-        poll_retries,
+        timeout,
         device.limits().max_buffer_size,
     )
 }
@@ -223,10 +191,10 @@ pub(crate) fn read_texture_rgba_staged(
     texture: &wgpu::Texture,
     width: u32,
     height: u32,
-    poll_retries: u32,
+    timeout: std::time::Duration,
     max_staging_bytes: u64,
 ) -> Result<Vec<u8>> {
-    let mut out = read_texture_raw_staged(device, queue, texture, width, height, poll_retries, max_staging_bytes)?;
+    let mut out = read_texture_raw_staged(device, queue, texture, width, height, timeout, max_staging_bytes)?;
     // Canonicalize a BGRA frame texture's texels to RGBA HERE — the
     // single native readback seam — so every caller (export/PDF/goldens,
     // un-premultiplication, comparisons) always sees canonical RGBA bytes no
@@ -246,7 +214,7 @@ pub(crate) fn read_texture_raw_staged(
     texture: &wgpu::Texture,
     width: u32,
     height: u32,
-    poll_retries: u32,
+    timeout: std::time::Duration,
     max_staging_bytes: u64,
 ) -> Result<Vec<u8>> {
     // A zero-dimension texture has no pixels to copy, and asking wgpu for the
@@ -321,7 +289,7 @@ pub(crate) fn read_texture_raw_staged(
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        poll_until_complete_with_budget(device, Some(submission), poll_retries)
+        moda_text_draw::device::wait_for_transfer(device, queue, Some(submission), Some(timeout))
             .context("device poll during readback")?;
         rx.recv().context("map_async channel")??;
 
@@ -671,7 +639,7 @@ mod tests {
             &texture,
             W,
             H,
-            READBACK_POLL_TIMEOUT_RETRIES,
+            TRANSFER_TIMEOUT,
             u64::MAX,
         )
         .expect("single-band readback");
@@ -686,7 +654,7 @@ mod tests {
             &texture,
             W,
             H,
-            READBACK_POLL_TIMEOUT_RETRIES,
+            TRANSFER_TIMEOUT,
             budget,
         )
         .expect("multi-band readback");
@@ -703,7 +671,7 @@ mod tests {
             &texture,
             W,
             H,
-            READBACK_POLL_TIMEOUT_RETRIES,
+            TRANSFER_TIMEOUT,
             1,
         )
         .expect("one-row-per-band readback");
@@ -723,7 +691,7 @@ mod tests {
                 &texture,
                 w,
                 h,
-                READBACK_POLL_TIMEOUT_RETRIES,
+                TRANSFER_TIMEOUT,
                 u64::MAX,
             )
             .expect("zero-dimension readback returns empty, not a validation error");

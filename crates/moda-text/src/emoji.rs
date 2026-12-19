@@ -254,7 +254,6 @@ pub(crate) fn text_segment(span: &[char]) -> Option<Segment> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flags::ships_single_codepoint_emoji;
 
     #[test]
     fn copyright_needs_vs16() {
@@ -270,12 +269,6 @@ mod tests {
 
     #[test]
     fn trademark_needs_vs16() {
-        // U+2122 is `Emoji=Yes, Emoji_Presentation=No` like © / ®, and Noto
-        // ships emoji_u2122.svg, so the SHIPPED_SINGLE_EMOJI gate cannot demote it —
-        // without the override the sign leaves the text run and paints as fixed grey
-        // artwork that ignores the run's family, weight and fill colour.
-        assert!(ships_single_codepoint_emoji(0x2122));
-
         // The claim is equivalence with ®: whatever shape the working override produces,
         // ™ must produce it too. Both split into ADJACENT TEXT segments rather than one
         // merged run — the pre-existing shape for © / ®, and harmless: only an `Emoji`
@@ -616,10 +609,6 @@ mod tests {
             "\u{2680}",
             "\u{1F000}",
         ] {
-            assert!(
-                !ships_single_codepoint_emoji(cluster.chars().next().unwrap() as u32),
-                "{cluster:?} unexpectedly has a shipped SVG — fixture assumption broken"
-            );
             assert_eq!(
                 split_text_into_segments(cluster),
                 vec![Segment::Text(cluster.to_string())],
@@ -667,31 +656,6 @@ mod tests {
             split_text_into_segments(family),
             vec![Segment::Emoji(family.to_string())]
         );
-    }
-
-    #[test]
-    fn shipped_single_emoji_ranges_are_sorted_and_disjoint() {
-        // `ships_single_codepoint_emoji` binary-searches, so a generator that
-        // emitted overlapping or unsorted ranges would silently answer wrong.
-        let table = crate::flags::SHIPPED_SINGLE_EMOJI;
-        assert!(table.len() > 100, "table looks truncated: {}", table.len());
-        for w in table.windows(2) {
-            assert!(w[0].0 <= w[0].1, "range {:?} is inverted", w[0]);
-            assert!(
-                w[0].1 < w[1].0,
-                "ranges {:?} and {:?} overlap or are unsorted",
-                w[0],
-                w[1]
-            );
-        }
-        // Boundary probes: every range's own endpoints hit, and the codepoint
-        // just past a range's end misses unless the next range starts there.
-        for (i, (lo, hi)) in table.iter().enumerate() {
-            assert!(ships_single_codepoint_emoji(*lo));
-            assert!(ships_single_codepoint_emoji(*hi));
-            let next_starts_here = table.get(i + 1).is_some_and(|(n, _)| *n == hi + 1);
-            assert_eq!(ships_single_codepoint_emoji(hi + 1), next_starts_here);
-        }
     }
 
     #[test]

@@ -6,6 +6,7 @@ license.workspace = true
 build = "build.rs"
 
 [dependencies]
+vork-gpu-wait = { path = "../vork-gpu-wait" }
 vork-limits = { path = "../vork-limits" }
 vork-inputs = { path = "../vork-inputs" }
 vork-time = { path = "../vork-time" }

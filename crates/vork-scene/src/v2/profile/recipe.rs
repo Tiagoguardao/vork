@@ -821,7 +821,8 @@ impl Profile {
                         Reflections::Environment
                     },
                     transmission_bounces: blocks.secondary.transmission.bounces.unwrap_or(blocks.secondary.bounces).min(blocks.secondary.bounces),
-                    refraction: if active && blocks.secondary.transmission.bounces != Some(0) {
+                    // A thin sheet can transmit the visible receiver without a secondary bounce.
+                    refraction: if !clay || (active && blocks.secondary.transmission.bounces != Some(0)) {
                         Refraction::Screen
                     } else {
                         Refraction::Environment

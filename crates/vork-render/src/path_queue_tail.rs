@@ -155,13 +155,6 @@ const ROUND_MEDIUM: &[&str] = &["MEDIUM_RESOLVE", "MEDIUM_SOURCE"];
 const ROUND_COMPUTE: &[&str] = &[
     "COMPUTE_SURFACE",
     "COMPUTE_WALK_EXIT",
-    "COMPUTE_AUTHORED",
-    "COMPUTE_WALK_EXIT_AUTHORED",
-    "COMPUTE_SHADOW_SHADE",
-    "COMPUTE_CAMERA_BOUNDARY",
-    "COMPUTE_SAMPLED_SOURCE",
-    // Shared by stage 27 (opaque_endpoints, solids == 0) and stage 28
-    // (BOUNDARY_CONTACT_STAGE, solids > 1), which both use QUEUE_OPAQUE_ENDPOINT.
     "COMPUTE_OPAQUE_ENDPOINT",
     "COMPUTE_REGION_PREFIX",
     "COMPUTE_BOUNDARY",
@@ -611,9 +604,9 @@ const UNIFORM: &[(&str, &str, &str)] = &[
     ("authored_flight", "uint4", ""),
     ("receiver", "uint4", "Lamp RGB rows, World tap bound and reserved medium terms."),
     (
-        "vm_materials",
+        "material_aovs",
         "uint4",
-        "Material bytecode VM header table base in material_words.",
+        "Y is nonzero when no material writes AOVs.",
     ),
 ];
 

@@ -1,0 +1,13 @@
+[package]
+name = "vork-gpu-wait"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+wgpu = "29"
+
+[dev-dependencies]
+wgpu = { version = "29", features = ["noop"] }

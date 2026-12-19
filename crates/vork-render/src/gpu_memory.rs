@@ -3,7 +3,7 @@ use anyhow::Result;
 use std::{
     cell::RefCell,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// Shared diagnostic for resource and dispatch admission against a known device limit.
@@ -69,15 +69,7 @@ pub(crate) fn frame_bindings<const N: usize>(
         &advice))
 }
 
-/// How often a wait gives the driver a chance to report a hung GPU.
-const LOSS_PROBE: Duration = Duration::from_secs(1);
-
-/// Wait for `submission` (all work submitted so far when `None`), however
-/// long it takes, then report any device error. NVIDIA reports a timed-out
-/// dispatch (Xid 109, CTX SWITCH TIMEOUT) as device loss only to a later
-/// submission: an unsliced wait on the hung work never returned (20 minutes on
-/// an L4). Each slice therefore submits an empty batch, and the loss arrives as
-/// an error within a few slices. The target is fixed before the first slice.
+/// Wait for a submission or snapshot the queue once.
 pub(crate) fn wait(device: &wgpu::Device, queue: &wgpu::Queue, errors: &Errors, submission: Option<wgpu::SubmissionIndex>) -> Result<()> {
     wait_with_deadline(device, queue, errors, submission, None)
 }
@@ -92,45 +84,7 @@ pub(crate) fn wait_or_stop(
     submission: &wgpu::SubmissionIndex,
     stop: &dyn crate::shot::StopSignal,
 ) -> Result<bool> {
-    const STOP_POLL: Duration = Duration::from_millis(10);
-    let mut last_heartbeat = Instant::now();
-    errors.check()?;
-    loop {
-        if stop.requested() {
-            return Ok(false);
-        }
-        match device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission.clone()),
-            timeout: Some(STOP_POLL),
-        }) {
-            Ok(_) => {
-                errors.check()?;
-                return Ok(true);
-            }
-            Err(wgpu::PollError::Timeout) => {
-                errors.check()?;
-                if last_heartbeat.elapsed() >= LOSS_PROBE {
-                    last_heartbeat = Instant::now();
-                    let needs_heartbeat = {
-                        #[cfg(target_os = "macos")]
-                        { unsafe { device.as_hal::<wgpu::hal::api::Metal>() }.is_none() }
-                        #[cfg(not(target_os = "macos"))]
-                        { true }
-                    };
-                    if needs_heartbeat {
-                        crate::command_finish::Segments::flush(queue);
-                        #[cfg(test)]
-                        WAIT_HEARTBEATS.with(|count| count.set(count.get() + 1));
-                    }
-                    errors.check()?;
-                }
-            }
-            Err(error) => {
-                errors.poll_failed(error)?;
-                return Ok(false);
-            }
-        }
-    }
+    wait_fixed(device, queue, errors, Some(submission.clone()), None, Some(&|| stop.requested()))
 }
 
 fn wait_with_deadline(device: &wgpu::Device, queue: &wgpu::Queue, errors: &Errors,
@@ -138,39 +92,16 @@ fn wait_with_deadline(device: &wgpu::Device, queue: &wgpu::Queue, errors: &Error
     profile_span!(_profile, "gpu_wait");
     #[cfg(feature = "frame-profile")]
     crate::frame_profile::count("gpu_wait_calls", 1);
-    let deadline = completion_timeout.map(|timeout| Instant::now() + timeout);
-    errors.check()?;
-    let target = submission.unwrap_or_else(|| crate::command_finish::Segments::flush(queue));
-    loop {
-        let slice = deadline.map_or(LOSS_PROBE, |end| {
-            LOSS_PROBE.min(end.saturating_duration_since(Instant::now()))
-        });
-        match device.poll(wgpu::PollType::Wait { submission_index: Some(target.clone()), timeout: Some(slice) }) {
-            Ok(_) => return errors.check(),
-            Err(wgpu::PollError::Timeout) => {
-                errors.check()?;
-                // NVIDIA reports Xid 109 timeouts only to a later submission;
-                // Metal reports command buffer errors through completion
-                // handlers and needs no extra empty submissions.
-                let needs_heartbeat = {
-                    #[cfg(target_os = "macos")]
-                    { unsafe { device.as_hal::<wgpu::hal::api::Metal>() }.is_none() }
-                    #[cfg(not(target_os = "macos"))]
-                    { true }
-                };
-                if needs_heartbeat {
-                    crate::command_finish::Segments::flush(queue);
-                    #[cfg(test)]
-                    WAIT_HEARTBEATS.with(|count| count.set(count.get() + 1));
-                }
-                errors.check()?;
-                if deadline.is_some_and(|end| Instant::now() >= end) {
-                    return Err(wgpu::PollError::Timeout.into());
-                }
-            }
-            Err(error) => return errors.poll_failed(error),
-        }
-    }
+    wait_fixed(device, queue, errors, submission, completion_timeout, None).map(|_| ())
+}
+
+fn wait_fixed(device: &wgpu::Device, queue: &wgpu::Queue, errors: &Errors,
+    submission: Option<wgpu::SubmissionIndex>, budget: Option<Duration>, stop: Option<&dyn Fn() -> bool>) -> Result<bool> {
+    vork_gpu_wait::wait(device, submission, budget, stop, || errors.check(), |_probe| {
+        #[cfg(test)]
+        if _probe { WAIT_HEARTBEATS.with(|count| count.set(count.get() + 1)); }
+        Ok(crate::command_finish::Segments::flush(queue))
+    }, |error| errors.poll_failed(error))
 }
 
 // Timeout heartbeats submitted by `wait` on this thread, so submission-count
@@ -473,14 +404,13 @@ impl Errors {
         self.check()?;
         Ok(result)
     }
-    fn poll_failed(&self, error: wgpu::PollError) -> Result<()> {
+    fn poll_failed(&self, error: wgpu::PollError) -> anyhow::Error {
         if let wgpu::PollError::DeviceLost(reason, message) = &error {
             // The callback may have the native command-buffer reason already.
             // A loss returned by poll is terminal even if the callback has yet to run.
             self.callback(*reason, message);
         }
-        self.check()?;
-        Err(anyhow::Error::from(error).context(crate::failure::FailureKind::Device))
+        self.check().err().unwrap_or_else(|| anyhow::Error::from(error).context(crate::failure::FailureKind::Device))
     }
     /// A completed map alone does not establish that frame execution succeeded.
     pub(crate) fn frame_complete<T>(&self, validity: Result<T>) -> Result<T> {
@@ -866,7 +796,7 @@ mod tests {
             let errors = Errors::default();
             if callback { errors.lose(TIMEOUT); }
             let reason = if callback { wgpu::DeviceLostReason::Parent } else { wgpu::DeviceLostReason::Unknown };
-            let poll = errors.poll_failed(wgpu::PollError::DeviceLost(reason, TIMEOUT.into())).unwrap_err();
+            let poll = errors.poll_failed(wgpu::PollError::DeviceLost(reason, TIMEOUT.into()));
             for error in [poll, errors.check().unwrap_err()] {
                 assert!(error.is::<crate::failure::GpuLost>());
                 assert_eq!(crate::failure::exit_code(&error), 4);
@@ -906,7 +836,7 @@ mod tests {
         let device = Errors::new(session.clone());
         device.callback(wgpu::DeviceLostReason::OutOfMemory, "Out of memory");
         for reason in [wgpu::DeviceLostReason::OutOfMemory, wgpu::DeviceLostReason::Parent] {
-            let error = device.poll_failed(wgpu::PollError::DeviceLost(reason, "driver detail".into())).unwrap_err();
+            let error = device.poll_failed(wgpu::PollError::DeviceLost(reason, "driver detail".into()));
             assert!(!error.is::<crate::failure::GpuLost>());
         }
         let replacement = Errors::new(session);
@@ -928,7 +858,7 @@ mod tests {
                 } else {
                     reason
                 };
-                let error = device.poll_failed(wgpu::PollError::DeviceLost(poll_reason, detail.into())).unwrap_err();
+                let error = device.poll_failed(wgpu::PollError::DeviceLost(poll_reason, detail.into()));
                 assert_eq!(error.is::<crate::failure::GpuLost>(), terminal);
                 assert_eq!(device.health().session.is_lost(), terminal);
                 assert!(device.health().check().is_err());

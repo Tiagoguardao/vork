@@ -87,22 +87,6 @@ pub fn check_compute_surface(code: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Candidate decoders derive the object-space ray from the candidate transform.
-/// NVIDIA's 595 compiler segfaults on the object-ray intrinsics in the material
-/// VM camera boundary compute engine (RTX PRO 6000 Blackwell).
-pub fn check_derived_object_rays(code: &[u8]) -> anyhow::Result<()> {
-    for instruction in instructions(code)? {
-        let instruction = instruction?;
-        anyhow::ensure!(
-            instruction.opcode != ::spirv::Op::RayQueryGetIntersectionObjectRayOriginKHR as u32
-                && instruction.opcode != ::spirv::Op::RayQueryGetIntersectionObjectRayDirectionKHR as u32,
-            "module reads a ray query object-ray intrinsic at byte {}",
-            instruction.offset
-        );
-    }
-    Ok(())
-}
-
 fn word(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(bytes.try_into().unwrap())
 }

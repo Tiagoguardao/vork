@@ -54,6 +54,30 @@ mod tests {
         }
         s
     }
+    #[test]
+    fn metal_flight_table_tracks_candidate_coverage() -> Result<()> {
+        let mut renderer = pollster::block_on(Renderer::create(
+            DeviceNeeds::ALL, DeviceMode::Noop(NoopWork::Compile),
+        ))?;
+        let fixture = vork_scene::v2::from_test_value(scene(Some(""), false))?;
+        let mut shader = slang_forward::SlangScene::queued_mesh();
+        shader.propagation = prepare(&renderer, &fixture, Path::new("."))?;
+        shader.triangle_flight = true;
+        renderer.adapter_info.backend = wgpu::Backend::Metal;
+        for coverage in [false, true] {
+            shader.surface_coverage = coverage;
+            // The light stage still calls emission programs after propagation is inlined.
+            for mode in [46, 52] {
+                let code = shader.path_stage_code(&renderer, &programs::Programs::default(), mode, true, None)?;
+                let stage = &code[0];
+                let source = std::str::from_utf8(&stage.bytes)?;
+                assert_eq!(stage.callable_table, source.contains("[[buffer(30)]]"), "stage {mode}, coverage={coverage}");
+                passes::path::metal::caller(source, stage.callable_table, code.len() > 1)?;
+            }
+        }
+        Ok(())
+    }
+
     fn render(r:&Renderer,s:Value)->Result<Vec<[f32;4]>> {
         let mut scene:vork_scene::v2::Scene=vork_scene::v2::from_test_value(s)?;
         scene.render.settings=vork_scene::v2::from_test_value(json!({"integrator":"path","samples":4,"denoiser":null}))?;

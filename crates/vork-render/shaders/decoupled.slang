@@ -807,10 +807,6 @@ struct OpaqueShade<V:IVariant,P:IProgram,R:ITransmittance,C:IDiffusionCapture,le
         #endif
     }
     #ifdef VORK_RECEIVER_DIFFUSION
-    uint receiver_record_offset() {
-        // Rust supplies the uint-word base of the second capture region.
-        return camera_config.receiver_record_offset;
-    }
     bool receiver_diffuses() {return C.enabled && camera_config.screen!=0u;}
     #endif
     // Both captures use the same sums; only their coverage and transport differ.
@@ -838,7 +834,7 @@ struct OpaqueShade<V:IVariant,P:IProgram,R:ITransmittance,C:IDiffusionCapture,le
         if (C.enabled) {
             clear_diffusion_record(subsurface_records,layout.diffusion(at));
             #ifdef VORK_RECEIVER_DIFFUSION
-            if (receiver_diffuses()) {clear_diffusion_record(subsurface_records,receiver_record_offset()+layout.diffusion(at));}
+            if (receiver_diffuses()) {clear_diffusion_record(receiver_records,layout.diffusion(at));}
             #endif
         }
     }
@@ -846,18 +842,18 @@ struct OpaqueShade<V:IVariant,P:IProgram,R:ITransmittance,C:IDiffusionCapture,le
         if (!C.enabled) {return;}
         let record=layout.diffusion(at);
         #ifdef VORK_RECEIVER_DIFFUSION
-        if (receiver_diffuses()) {capture_record(receiver_record_offset()+record,receiver_coverage,receiver_coverage,receiver_world,receiver_diffusion);}
+        if (receiver_diffuses()) {capture_record(receiver_records,record,receiver_coverage,receiver_coverage,receiver_world,receiver_diffusion);}
         #endif
-        capture_record(record,diffusion_coverages.x,diffusion_coverages.y,diffusion_world,diffusion);
+        capture_record(subsurface_records,record,diffusion_coverages.x,diffusion_coverages.y,diffusion_world,diffusion);
     }
-    void capture_record(uint record, float coverage, float geometric_coverage, float3 world, Diffusion d) {
-        if (coverage<=0.) {clear_diffusion_record(subsurface_records,record);return;}
+    void capture_record(RWStructuredBuffer<uint> records, uint record, float coverage, float geometric_coverage, float3 world, Diffusion d) {
+        if (coverage<=0.) {clear_diffusion_record(records,record);return;}
         let n=max(coverage,1e-30);
         let light=resolve_diffusion(d.light_albedo,d.albedo,d.light,n);
         let ambient=resolve_diffusion(d.ambient_albedo,d.albedo,d.ambient,n);
         let radius=d.radius/n;let albedo=d.albedo/visibility_samples();
         let position=mul(float4(world/n,1.),frame.view).xyz;
-        store_diffusion(subsurface_records,record,DiffusionReceiver(light,ambient,radius,albedo,position,coverage/float(visibility_samples()),geometric_coverage/float(visibility_samples())));
+        store_diffusion(records,record,DiffusionReceiver(light,ambient,radius,albedo,position,coverage/float(visibility_samples()),geometric_coverage/float(visibility_samples())));
     }
     // Transparent surfaces retain their own receiver, weighted by exactly the
     // incoming coverage transmittance and opacity used by front composition.

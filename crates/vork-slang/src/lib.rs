@@ -32,7 +32,6 @@ pub use stdlib_cache::set_stdlib_cache_dir;
 pub use identity::{ClosedInputIdentity, InputIdentity, InstalledInputs, MissingDependency, PreparedModules, PreparedProgram};
 pub mod metal_source;
 pub mod spirv;
-pub mod vm;
 mod counted_loop;
 
 use anyhow::{Context, Result, bail, ensure};

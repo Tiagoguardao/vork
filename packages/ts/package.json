@@ -1,6 +1,6 @@
 {
   "name": "@voyager-so/vork",
-  "version": "0.9.3",
+  "version": "0.9.4",
   "description": "Rust-generated scene types, JSON Schema and serialization for vork",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",

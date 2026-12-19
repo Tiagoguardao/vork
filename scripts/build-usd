@@ -31,6 +31,8 @@ def checkout(name, repo, ref):
     if not (src / ".git").exists():
         subprocess.run(["git", "init", src], check=True)
         subprocess.run(["git", "-C", src, "remote", "add", "origin", repo], check=True)
+    if target == "windows-x64":
+        subprocess.run(["git", "-C", src, "config", "--local", "core.longpaths", "true"], check=True)
     subprocess.run(["git", "-C", src, "fetch", "--depth=1", "origin", ref], check=True)
     subprocess.run(["git", "-C", src, "checkout", "--detach", "FETCH_HEAD"], check=True)
     return src

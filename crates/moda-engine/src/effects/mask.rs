@@ -4055,7 +4055,7 @@ impl MaskAtlas {
                     });
                     crate::scratch::submit(queue, [std::mem::replace(encoder, next).finish()]);
                     scratch.submit_capture_prefix(queue);
-                    moda_text_draw::device::wait(device, None).context("retiring mask coverage chunk")?;
+                    moda_text_draw::device::wait_for_transfer(device, queue, None, None).context("retiring mask coverage chunk")?;
                 }
             }
             cache.atlas_passes += atlas_passes;

@@ -1135,6 +1135,7 @@ void shade_photon_gather<P:IProgram>(uint3 dispatch_id) {
     uint tag = material_records[material].tag.x;
     bool authored_triangle = tag != 0u && !hit.field && hit.barycentrics.x >= 0.;
     uint width, height; path_output.GetDimensions(width, height);
+    // Film samples integrate normal variation. Keep material derivatives without widening the BSDF.
     float2 pixel_footprint = authored_triangle && (exit_surface || bounce > 0u || (path_settings.sampling.z & PATH_SPECULAR_AA) == 0u)
         ? float2(0.) : float2(2. / float(width), 2. / float(height));
     var h = dielectric_point<P, PathGeometry, false>(PathGeometry(path_words, path_hit_buffers), hit, direction, pixel_footprint);
@@ -1162,8 +1163,6 @@ void shade_photon_gather<P:IProgram>(uint3 dispatch_id) {
     if (!exit_surface && rejected_cutout(rgb.value, sampler)) return;
     if (!exit_surface && h.s.is_hair) return;
     let smooth_normal = h.s.geometric;
-    let normal_dx = h.k.normal_dx;
-    let normal_dy = h.k.normal_dy;
     uint index = tracks_optics() ? path_pixels[column_address(PathColumn.Interface, slot)] : 0u;
     let at = index != 0u ? interface_at(index) : 0u;
     let decision = BoundaryDecision.read(index);
@@ -1180,15 +1179,6 @@ void shade_photon_gather<P:IProgram>(uint3 dispatch_id) {
     }
     let sampled = prepare_for_wavelength(rgb);
     var c = final_path_closure<Unspecialized>(sampled.value);
-    let solid_transmission = !c.geometry_thin_walled && c.base_metalness < 1. && c.transmission_weight > 0.;
-    let straight_sheet = c.geometry_thin_walled && c.transmission_weight > 0. && c.specular_roughness == 0.;
-    if ((path_settings.sampling.z & PATH_SPECULAR_AA) != 0u && bounce == 0u && !exit_surface &&
-        !solid_transmission && !straight_sheet) {
-        let variance = (dot(normal_dx, normal_dx) + dot(normal_dy, normal_dy)) * (0.75 * 0.75 / 12.);
-        let alpha = specular_alpha(c.specular_roughness);
-        if (variance > alpha * alpha)
-            c.specular_roughness = sqrt(sqrt(min(variance, 1.)));
-    }
 #ifdef VORK_NO_FILM
     c.thin_film_weight = 0.;
     c.thin_film_thickness = 0.;

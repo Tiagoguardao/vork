@@ -2720,10 +2720,6 @@ impl Shot {
         #[cfg(test)]
         if let Some(compute) = &installed.compute { report["test_simulation_ticks"] = compute.cursor.lock().unwrap().replay_ticks.into(); }
         report["deferred_variants"] = installed.deferred_variants().into();
-        let vm_native_fallbacks: &[crate::install::VmNativeFallback] =
-            if install_reused { &[] } else { installed.vm_native_fallbacks() };
-        report["vm_native_fallback_count"] = vm_native_fallbacks.len().into();
-        report["vm_native_fallbacks"] = serde_json::to_value(vm_native_fallbacks)?;
         if diagnostics {
             report["memory_frames"] = memory_frames.into();
             report["retained_gpu_bytes"] = renderer.residency.retained_bytes().into();

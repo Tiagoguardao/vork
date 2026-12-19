@@ -727,95 +727,6 @@ pub(crate) struct ReflectionsWavefrontPipelines {
     pub(crate) continue_trace: Option<pipelines::Drawn<wgpu::ComputePipeline>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum VmFallbackKind {
-    UnsupportedCapability,
-    CompileError,
-}
-
-impl VmFallbackKind {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::UnsupportedCapability => "unsupported_capability",
-            Self::CompileError => "compile_error",
-        }
-    }
-}
-
-/// Recorded reason a path scene's authored surface program fell back from the
-/// pre-built material bytecode VM to synchronous native callables.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct VmNativeFallback {
-    pub(crate) entry: String,
-    pub(crate) kind: VmFallbackKind,
-    pub(crate) reason: String,
-}
-
-enum VmLowering {
-    Lowered(Vec<vork_slang::vm::VmProgram>),
-    Fallback(Vec<VmNativeFallback>),
-}
-
-fn lower_material_vm<F>(
-    programs: &[std::sync::Arc<vork_slang::Program>],
-    entries: &[String],
-    compile: F,
-) -> VmLowering
-where
-    F: Fn(&vork_slang::Program) -> Result<vork_slang::vm::VmProgram> + Sync,
-{
-    let entry_for = |idx: usize, p: &vork_slang::Program| -> String {
-        entries
-            .get(idx)
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .unwrap_or_else(|| p.surface.clone())
-    };
-    let mut fallbacks = Vec::new();
-    for (idx, p) in programs.iter().enumerate() {
-        let mut reasons = Vec::new();
-        if p.aov.is_some() {
-            reasons.push("writes_aovs");
-        }
-        if p.capabilities.lit {
-            reasons.push("uses_lit");
-        }
-        if p.capabilities.dependencies.trace {
-            reasons.push("uses_trace");
-        }
-        if !reasons.is_empty() {
-            fallbacks.push(VmNativeFallback {
-                entry: entry_for(idx, p),
-                kind: VmFallbackKind::UnsupportedCapability,
-                reason: reasons.join(", "),
-            });
-        }
-    }
-    if !fallbacks.is_empty() {
-        return VmLowering::Fallback(fallbacks);
-    }
-    let results: Vec<Result<vork_slang::vm::VmProgram>> =
-        crate::programs::parallel_map(programs, |p| Ok(compile(p)))
-            .expect("infallible material VM compilation wrapper");
-    let mut lowered = Vec::with_capacity(results.len());
-    for (idx, (p, res)) in programs.iter().zip(results).enumerate() {
-        match res {
-            Ok(vm_prog) => lowered.push(vm_prog),
-            Err(err) => fallbacks.push(VmNativeFallback {
-                entry: entry_for(idx, p),
-                kind: VmFallbackKind::CompileError,
-                reason: format!("{err:#}"),
-            }),
-        }
-    }
-    if fallbacks.is_empty() {
-        VmLowering::Lowered(lowered)
-    } else {
-        VmLowering::Fallback(fallbacks)
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ViewLightGroups {
     pub names: Vec<String>,
@@ -837,7 +748,7 @@ pub struct InstalledScene {
     pub(crate) nested_world: bool,
     pub(crate) warnings: crate::warnings::Notices,
     pub(crate) static_resources: StaticResources,
-    pub(crate) editable_camera_poses: Vec<bool>,
+    pub(crate) editable_poses: Vec<bool>,
     pub(crate) edit_animated_inputs: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     pub(crate) first_program_material: Option<String>,
     pub(crate) authored_normal_warnings: std::sync::Arc<crate::frame::AuthoredNormalWarnings>,
@@ -850,8 +761,6 @@ pub struct InstalledScene {
     pub(crate) light_groups: Vec<String>,
     pub(crate) main_light_groups: ViewLightGroups,
     pub(crate) image_light_groups: Vec<ViewLightGroups>,
-    pub(crate) vm_table_base: u32,
-    pub(crate) vm_native_fallbacks: Vec<VmNativeFallback>,
     pub(crate) cryptomatte: crate::cryptomatte::InstalledCryptomatte,
     pub(crate) footage: std::collections::BTreeMap<String, crate::footage::Installed>,
     pub(crate) file_images: std::collections::BTreeMap<String, wgpu::TextureView>,
@@ -907,6 +816,8 @@ pub struct InstalledScene {
     pub(crate) spectral: bool,
     pub(crate) dispersion_only: bool,
     pub(crate) photon_caustics: bool,
+    // None when the profile did not request photons, before geometry admission.
+    photon_geometry: Option<bool>,
     pub(crate) propagation_base: u32,
     pub(crate) shared_connection_visibility: bool,
     pub(crate) glossy_world_permitted: bool,
@@ -1371,9 +1282,103 @@ pub(crate) fn summarize_light_groups_meta(frames: &[serde_json::Value]) -> (serd
     (serde_json::Value::Object(summary), true)
 }
 
+/// Geometry-dependent admission must agree at install and before a retained write.
+/// The per-frame reduction only runs if installation allocated the photon stage.
+fn photon_eligible<'a>(
+    modes: &crate::photon_bounds::CasterModes,
+    draws: impl Iterator<Item = &'a Draw> + Clone,
+    materials: &[Material],
+    roots: &[MeshRoot],
+    nodes: &[EvalNode],
+    animation: &animation::Plan,
+    targets: &crate::targets::Plan,
+    compute: Option<&compute::Compute>,
+    light_plan: &LightPlan,
+    links: &lights::links::Links,
+    model: impl Fn(usize) -> Mat4,
+) -> bool {
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    let mut dynamic_caster = false;
+    for (i, draw) in draws.clone().enumerate() {
+        let mat = &materials[draw.material];
+        let is_caster = modes.includes(mat);
+        if !is_caster || draw.instances.is_empty() { continue; }
+        if draw.evaluated() || compute.is_some_and(|c| c.computed_draw(i)) {
+            dynamic_caster = true;
+            continue;
+        }
+        let local_bounds = if draw.procedural_points.is_some() { draw.generated_bounds } else { draw.bounds };
+        for object in draw.instances.clone() {
+            let root = &roots[object as usize];
+            if !crate::passes::path::position_at_rest(root.frame(), nodes, animation, targets) {
+                dynamic_caster = true;
+                continue;
+            }
+            let (a, b) = crate::shadow_envelope::transformed(model(object as usize), local_bounds);
+            if !a.is_finite() || !b.is_finite() {
+                continue;
+            }
+            lo = lo.min(a);
+            hi = hi.max(b);
+        }
+    }
+    let has_receiver = draws.clone().any(|draw| {
+        !draw.instances.is_empty() && materials[draw.material].photon_receiver
+    });
+    let static_aperture = (!dynamic_caster).then(|| {
+        let center = (lo + hi) * 0.5;
+        let radius = (hi - lo).length() * 0.5;
+        (center.is_finite() && radius.is_finite() && radius > 0.)
+            .then_some([center.x, center.y, center.z, radius])
+    }).flatten();
+    if has_receiver && (dynamic_caster || static_aperture.is_some()) {
+        let possible_visibility = animation.possible_visibility_masks(nodes);
+        let has_small_lamp = light_plan.nodes.iter().copied().any(|id| {
+            crate::lights::photon_lamp(
+                &nodes[id], id, possible_visibility[id], links,
+                nodes[id].world, static_aperture, true,
+            )
+        });
+        if has_small_lamp { return true; }
+        let mut instances = draws.enumerate()
+            .flat_map(|(i, d)| d.instances.clone().map(move |row| (i, d, row)));
+        return instances.any(|(index, draw, object)| {
+            if !materials[draw.material].constant_emission
+                || !crate::emitters::supports(draw, &materials[draw.material], false)
+            {
+                return false;
+            }
+            let Some([cx, cy, cz, radius]) = static_aperture else { return true; };
+            if draw.evaluated() || compute.is_some_and(|c| c.computed_draw(index))
+                || !crate::passes::path::position_at_rest(roots[object as usize].frame(), nodes, animation, targets)
+            {
+                return true;
+            }
+            let local_bounds = if draw.procedural_points.is_some() { draw.generated_bounds } else { draw.bounds };
+            let (a, b) = crate::shadow_envelope::transformed(model(object as usize), local_bounds);
+            let ec = (a + b) * 0.5;
+            let er = (b - a).length() * 0.5;
+            if !ec.is_finite() || !er.is_finite() || er <= 0. { return false; }
+            let d = ((ec - Vec3::new(cx, cy, cz)).length() - radius).max(er);
+            (std::f32::consts::PI * er * er) / (d * d) <= 0.25
+        });
+    }
+    false
+}
+
 impl InstalledScene {
-    pub(crate) fn vm_native_fallbacks(&self) -> &[VmNativeFallback] {
-        &self.vm_native_fallbacks
+    pub(crate) fn preserves_photon_geometry(&self, replacement: Option<(usize, &Draw)>, model: impl Fn(usize) -> Mat4) -> bool {
+        let Some(previous) = self.photon_geometry else { return true; };
+        let draws = self.draws.iter().enumerate().map(|(i, draw)| match replacement {
+            Some((index, edited)) if i == index => edited,
+            _ => draw,
+        });
+        previous == photon_eligible(
+            &crate::photon_bounds::CasterModes::new(&self.render), draws, &self.materials,
+            &self.roots, &self.nodes, &self.animation, &self.targets, self.compute.as_ref(),
+            &self.light_plan, &self.links, model,
+        )
     }
 
     /// Group membership and render-time emission evaluated at `request` for `meta.json`'s
@@ -2082,7 +2087,7 @@ impl InstalledScene {
                 ray_refraction: requested_refraction,
                 no_screen_refraction: false, no_solid_transmission_bounces: false,
                 connection_transmission, pane_connection:false, thin_sheet_connection:false, ranked_coverage:allocation_dependencies.coverage, surface_coverage:false, attribute_coverage:false, evaluated_coverage:false, opacity_only:false, direct_emission_only:false, shadow_capacity:0,
-                no_shadow_containment: false, boundary_compute: false, boundary_constant_only: false, boundary_no_contacts: false, no_points: false, procedural_hits: false, native_curves:false, unit_ior: false, unit_boundary_ior: false, no_gltf_tint: false, gltf_dielectric_specular: false, surface_response: Default::default(), direct_surface_slots: Vec::new(),
+                no_shadow_containment: false, boundary_compute: false, boundary_constant_only: false, boundary_no_contacts: false, no_camera_optics: false, no_points: false, procedural_hits: false, native_curves:false, unit_ior: false, unit_boundary_ior: false, no_gltf_tint: false, gltf_dielectric_specular: false, surface_response: Default::default(), direct_surface_slots: Vec::new(),
                 shadow_surface_programs: Vec::new(), solid_surface_programs: Vec::new(), endpoint_surface_programs: Vec::new(),
                 probes: effects.probes,
                 fibre: effects.fibre,
@@ -2116,9 +2121,6 @@ impl InstalledScene {
                 shared_lamp_hits: false,
                 closest_filter_programs: Default::default(),
                 shadow_filter_programs: Default::default(),
-                vm_material_stage: false,
-                vm_aux_stages: 0,
-                vm_native_slots: None,
                 software_raster: r.adapter_info.device_type == wgpu::DeviceType::Cpu,
                 medium: medium.as_ref().map(|m|std::sync::Arc::new(m.native.clone())),
             };
@@ -3463,6 +3465,14 @@ impl InstalledScene {
         // Thin and solid interfaces use the same scene continuation. Refine
         // transport against installed materials, independently of solid occupancy.
         let has_transmission = draws.iter().any(|draw| materials[draw.material].transmissive);
+        // Only thin interfaces can reach the opaque receiver at zero depth.
+        if let Some(raster) = render.settings.integrator.raster_mut()
+            && raster.refraction == vork_scene::Refraction::Screen
+            && raster.transmission_bounces == 0
+            && !draws.iter().any(|draw| materials[draw.material].thin_receiver(&animated_inputs))
+        {
+            raster.refraction = vork_scene::Refraction::Environment;
+        }
         let ray_refraction = requested_refraction && has_transmission;
         slang.ray_refraction = ray_refraction;
         slang.no_screen_refraction = render.settings.integrator.raster()
@@ -4849,78 +4859,7 @@ impl InstalledScene {
                 world_root,
             )?
         };
-        // The 0.9.2 release uses native callables from the first authored-material frame.
-        const USE_MATERIAL_VM: bool = false;
-        let (vm_table_base, vm_native_fallbacks) = if USE_MATERIAL_VM && effects.path
-            && let Some(progs) = &programs
-            && !progs.compiled_programs().is_empty()
-        {
-            let mut program_entries = vec![std::collections::BTreeSet::<String>::new(); progs.compiled_programs().len()];
-            for (name, &slot) in &native_ids {
-                let tag = records[slot].tag[0];
-                if tag == 0 {
-                    continue;
-                }
-                if let Some(entries) = program_entries.get_mut(tag as usize - 1) {
-                    if let Some(material) = input.materials.get(name) {
-                        entries.insert(material.program.clone());
-                    } else {
-                        entries.insert(name.clone());
-                    }
-                }
-            }
-            let entries: Vec<String> = program_entries
-                .into_iter()
-                .map(|names| names.into_iter().collect::<Vec<_>>().join(", "))
-                .collect();
-            let vm_abi = crate::programs::abi();
-            let t_vm = std::time::Instant::now();
-            match lower_material_vm(progs.compiled_programs(), &entries, |p| {
-                vork_slang::vm::compile_surface_program(p, &vm_abi)
-            }) {
-                VmLowering::Lowered(vm_progs) => {
-                    let mut headers = Vec::with_capacity(vm_progs.len() * 5);
-                    let mut total_code = 0usize;
-                    let mut peak_mem = 0u32;
-                    for vp in &vm_progs {
-                        let code_base = record_words + material_words.len() as u32;
-                        let code_len = vp.code.len() as u32;
-                        total_code += vp.code.len();
-                        peak_mem = peak_mem.max(vp.mem_words + vp.blend_pool_slots * vp.closure_struct_words);
-                        material_words.extend_from_slice(&vp.code);
-                        let const_base = record_words + material_words.len() as u32;
-                        material_words.extend_from_slice(&vp.consts);
-                        headers.extend_from_slice(&[code_base, code_len, const_base, vp.mem_words, vp.flags]);
-                    }
-                    let base = record_words + material_words.len() as u32;
-                    material_words.extend_from_slice(&headers);
-                    slang.vm_material_stage = true;
-                    if std::env::var_os("VORK_TRACE_OPEN").is_some() || std::env::var_os("VORK_TRACE_PATH_LIBRARIES").is_some() {
-                        diagnostic!("material-vm: lowered {} surface programs ({total_code} words, peak_mem={peak_mem}) in {:.3}s",
-                            vm_progs.len(), t_vm.elapsed().as_secs_f64());
-                    }
-                    (base, Vec::new())
-                }
-                VmLowering::Fallback(fallbacks) => {
-                    let trace = std::env::var_os("VORK_TRACE_OPEN").is_some()
-                        || std::env::var_os("VORK_TRACE_PATH_LIBRARIES").is_some();
-                    for fb in &fallbacks {
-                        if trace || fb.kind == VmFallbackKind::CompileError {
-                            diagnostic!(
-                                "material-vm: falling back to native callables for {} [{}]: {}",
-                                fb.entry,
-                                fb.kind.as_str(),
-                                fb.reason
-                            );
-                        }
-                    }
-                    (0, fallbacks)
-                }
-            }
-        } else {
-            (0, Vec::new())
-        };
-        // Shutter endpoints follow the entire static table, including light groups and VM programs.
+        // Shutter endpoints follow the entire static table, including light groups.
         let table_bytes = std::mem::size_of_val(records.as_slice()) as u64 + material_words.len() as u64 * 4;
         admit_material_table(&r.device.limits(), table_bytes, 0)?;
         let mut record_bytes = bytemuck::cast_slice::<_, u8>(&records).to_vec();
@@ -5561,7 +5500,7 @@ impl InstalledScene {
             && !queues.solid && !queues.camera_boundary
             && !queues.weight_arrivals && !queues.physical_hair && !crate::catcher::has_catchers(input);
         // Automatic progressive photon caustics: active when the scene has
-        // refractive caustic casters (static, keyframed, rigid-take, or
+        // reflective or refractive casters (static, keyframed, rigid-take, or
         // GPU-evaluated) and at least one small light or compact emitter.
         // The caster aperture, sun launch distance, and distance-dependent lamp
         // flags are reduced per sample on the GPU in photon_bounds::Frame.
@@ -5571,91 +5510,28 @@ impl InstalledScene {
                 && (modes.refractive || modes.reflective)
         });
         let mut photon_caustics = false;
-        if photon_requested {
-            let mut lo = Vec3::splat(f32::INFINITY);
-            let mut hi = Vec3::splat(f32::NEG_INFINITY);
-            let mut dynamic_caster = false;
-            for (i, draw) in draws.iter().enumerate() {
-                let mat = &materials[draw.material];
-                let is_caster = modes.includes(mat);
-                if !is_caster || draw.instances.is_empty() { continue; }
-                if draw.evaluated() || compute.as_ref().is_some_and(|c| c.computed_draw(i)) {
-                    dynamic_caster = true;
-                    continue;
-                }
-                let local_bounds = if draw.procedural_points.is_some() { draw.generated_bounds } else { draw.bounds };
-                for object in draw.instances.clone() {
-                    let root = &roots[object as usize];
-                    if !crate::passes::path::position_at_rest(root.frame(), &nodes, &animation, &targets) {
-                        dynamic_caster = true;
-                        continue;
-                    }
-                    let (a, b) = crate::shadow_envelope::transformed(objects[object as usize].model, local_bounds);
-                    if !a.is_finite() || !b.is_finite() {
-                        continue;
-                    }
-                    lo = lo.min(a);
-                    hi = hi.max(b);
-                }
-            }
-            let has_receiver = draws.iter().any(|draw| {
-                !draw.instances.is_empty() && materials[draw.material].photon_receiver
-            });
-            let static_aperture = (!dynamic_caster).then(|| {
-                let center = (lo + hi) * 0.5;
-                let radius = (hi - lo).length() * 0.5;
-                (center.is_finite() && radius.is_finite() && radius > 0.)
-                    .then_some([center.x, center.y, center.z, radius])
-            }).flatten();
-            if has_receiver && (dynamic_caster || static_aperture.is_some()) {
-                let possible_visibility = animation.possible_visibility_masks(&nodes);
-                let has_small_lamp = light_plan.nodes.iter().copied().any(|id| {
-                    crate::lights::photon_lamp(
-                        &nodes[id], id, possible_visibility[id], &links,
-                        nodes[id].world, static_aperture, true,
-                    )
-                });
-                let has_compact_emitter = !has_small_lamp && instances.iter().any(|&(index, object)| {
-                    let draw = &draws[index];
-                    if records[draw.material].tag[2] & vork_slang::registry::FLAG_CONSTANT_PROGRAM_EMISSION == 0
-                        || !crate::emitters::supports(draw, &materials[draw.material], false)
-                    {
-                        return false;
-                    }
-                    let Some([cx, cy, cz, radius]) = static_aperture else { return true; };
-                    if draw.evaluated() || compute.as_ref().is_some_and(|c| c.computed_draw(index))
-                        || !crate::passes::path::position_at_rest(roots[object as usize].frame(), &nodes, &animation, &targets)
-                    {
-                        return true;
-                    }
-                    let local_bounds = if draw.procedural_points.is_some() { draw.generated_bounds } else { draw.bounds };
-                    let (a, b) = crate::shadow_envelope::transformed(objects[object as usize].model, local_bounds);
-                    let ec = (a + b) * 0.5;
-                    let er = (b - a).length() * 0.5;
-                    if !ec.is_finite() || !er.is_finite() || er <= 0. { return false; }
-                    let d = ((ec - Vec3::new(cx, cy, cz)).length() - radius).max(er);
-                    (std::f32::consts::PI * er * er) / (d * d) <= 0.25
-                });
-                if has_small_lamp || has_compact_emitter {
-                    let unsupported_reason = if queues.propagation { Some("the scene uses custom propagation") }
-                        else if queues.fields { Some("the scene uses implicit fields") }
-                        else if queues.lit_receivers { Some("the scene uses custom lit receivers") }
-                        else if spectral && !dispersion_only { Some("the scene uses spectral transport beyond glass dispersion") }
-                        else if camera_programs.iter().any(|c| !c.standard_camera || c.sensor || c.spectral) { Some("the camera uses custom rays or sensor response") }
-                        else if crate::catcher::has_mattes(input) { Some("the scene uses matte catchers") }
-                        else if !active_light_groups.is_empty() { Some("the scene uses light groups") }
-                        else { None };
-                    if let Some(reason) = unsupported_reason {
-                        crate::warnings::dropped_once(
-                            "photon_caustics_unavailable",
-                            serde_json::json!({"reason": reason}),
-                            format!("Photon caustics are unavailable because {reason}. Rendering refractive caustics with ordinary path tracing."),
-                        );
-                    } else {
-                        photon_caustics = true;
-                        light_plan.photon_caustics = true;
-                    }
-                }
+        let photon_geometry = photon_requested.then(|| photon_eligible(
+            &modes, draws.iter(), &materials, &roots, &nodes, &animation, &targets,
+            compute.as_ref(), &light_plan, &links, |row| objects[row].model,
+        ));
+        if photon_geometry == Some(true) {
+            let unsupported_reason = if queues.propagation { Some("the scene uses custom propagation") }
+                else if queues.fields { Some("the scene uses implicit fields") }
+                else if queues.lit_receivers { Some("the scene uses custom lit receivers") }
+                else if spectral && !dispersion_only { Some("the scene uses spectral transport beyond glass dispersion") }
+                else if camera_programs.iter().any(|c| !c.standard_camera || c.sensor || c.spectral) { Some("the camera uses custom rays or sensor response") }
+                else if crate::catcher::has_mattes(input) { Some("the scene uses matte catchers") }
+                else if !active_light_groups.is_empty() { Some("the scene uses light groups") }
+                else { None };
+            if let Some(reason) = unsupported_reason {
+                crate::warnings::dropped_once(
+                    "photon_caustics_unavailable",
+                    serde_json::json!({"reason": reason}),
+                    format!("Photon caustics are unavailable because {reason}. Rendering refractive caustics with ordinary path tracing."),
+                );
+            } else {
+                photon_caustics = true;
+                light_plan.photon_caustics = true;
             }
         }
         if let Some(path) = render.settings.integrator.path_mut() {
@@ -5671,18 +5547,22 @@ impl InstalledScene {
         // Photon caustics claim the camera_boundary interface record and own
         // caustic light-hit merging, so lamp replay cannot coexist with them.
         slang.shared_lamp_hits &= !photon_caustics;
-        // A scattered camera ray can enqueue a second coverage walk for
-        // ray-owned controls, AOVs or denoising guides.
-        let needs_medium_outputs = plan.effects.implicit || slang.propagation.is_some()
-            || slang.denoise || !active_cryptomatte.is_empty()
+        // Only Cryptomatte and named AOVs can enqueue PendingCameraData
+        // after a scatter (path_stages.slang). Surface guides use stage 30
+        // even with fields or propagation when that walk is unreachable.
+        // Keep the existing replay policy for allocated AOVs. A declaration
+        // alone does not request first outputs when no material writes it.
+        let needs_medium_outputs = !active_cryptomatte.is_empty()
             || (!render.aovs.is_empty() && allocation_dependencies.aovs
-                && (installed_programs.writes_aovs() || crate::catcher::has_mattes(input)));
+                && (plan.effects.implicit || slang.propagation.is_some() || slang.denoise
+                    || installed_programs.writes_aovs() || crate::catcher::has_mattes(input)));
         // A proved opaque authored surface can color a guide, but cannot reject
         // a triangle candidate or contribute a transmitting contact.
         let blocks = |flags: u32| flags & (opaque | constants::FLAG_VERTEX_ALPHA) == opaque;
         let triangle_guides = queues.medium && !plan.effects.implicit && slang.denoise
             && render.aovs.is_empty() && !slang.procedural_hits
             && records.iter().all(|record| record.tag[0] == 0 || blocks(record.tag[2]));
+        slang.no_camera_optics = !queues.tracks_optics();
         queues.plan_first_outputs(needs_medium_outputs, triangle_guides, || {
             // Include installed records a device-authored placement can select.
             !slang.procedural_hits && records.iter().all(|record|
@@ -6124,7 +6004,7 @@ impl InstalledScene {
             warnings: Default::default(),
             nested_world: options.view_picture,
             compiler_inputs,
-            editable_camera_poses: Vec::new(),
+            editable_poses: Vec::new(),
             edit_animated_inputs: if kept_view {animated_inputs} else {Default::default()},
             first_program_material: native_ids.iter().find(|(_, slot)| materials[**slot].program != 0)
                 .map(|(name, _)| scene.origins.get(&format!("materials.{name}"))
@@ -6138,8 +6018,6 @@ impl InstalledScene {
             light_groups: active_light_groups,
             main_light_groups,
             image_light_groups,
-            vm_table_base,
-            vm_native_fallbacks,
             cryptomatte,
             geometry_stages,
             footage: std::mem::take(&mut textures.footage), file_images,
@@ -6200,6 +6078,7 @@ impl InstalledScene {
             spectral,
             dispersion_only,
             photon_caustics,
+            photon_geometry,
             links,
             medium_edit: if options.previous_resources.is_some() { medium.as_ref().map(|m| m.edit_layout()).transpose()?.flatten() } else { None },
             medium_base,
@@ -7766,133 +7645,6 @@ mod light_groups_meta_tests {
         let frames = eval_light_groups(doc, &["panel", "ungrouped"], &roots, None, &[0.0])?;
         assert_eq!(frames[0]["panel"][0]["emission"], "per_instance");
         assert!(frames[0]["panel"][0].get("emission_luminance").is_none());
-        Ok(())
-    }
-
-    fn test_program(surface: &str, aov: Option<&str>, lit: bool, trace: bool) -> std::sync::Arc<vork_slang::Program> {
-        let mut capabilities = vork_slang::ProgramCapabilities::default();
-        capabilities.lit = lit;
-        capabilities.dependencies.trace = trace;
-        let program: vork_slang::Program = serde_json::from_value(json!({
-            "capabilities": capabilities,
-            "displacement_attributes": [],
-            "displacement_images": [],
-            "displacement_uses_normal": false,
-            "displacement_uses_time": false,
-            "displacement_inputs": [],
-            "wgsl": "",
-            "surface": surface,
-            "aov": aov,
-            "slang": "",
-            "include": [],
-            "inputs": { "fields": [], "words": 0, "images": 0 },
-            "dependencies": [],
-            "warnings": "",
-            "dropped_stages": [],
-            "effects": ""
-        }))
-        .expect("construct test Program");
-        std::sync::Arc::new(program)
-    }
-
-    fn dummy_vm_program() -> vork_slang::vm::VmProgram {
-        vork_slang::vm::VmProgram {
-            code: vec![1, 2],
-            consts: vec![3],
-            mem_words: 4,
-            blend_pool_slots: 0,
-            closure_struct_words: 0,
-            flags: 0,
-            context_words: 0,
-            closure_words: 0,
-        }
-    }
-
-    #[test]
-    fn lower_material_vm_records_fallbacks_for_capabilities_and_compile_errors() -> Result<()> {
-        // Eligible programs lower cleanly with zero fallbacks.
-        let ok_progs = vec![
-            test_program("surface_ok_a", None, false, false),
-            test_program("surface_ok_b", None, false, false),
-        ];
-        let entries = vec!["wood".to_owned(), "brass".to_owned()];
-        match lower_material_vm(&ok_progs, &entries, |_| Ok(dummy_vm_program())) {
-            VmLowering::Lowered(lowered) => assert_eq!(lowered.len(), 2),
-            VmLowering::Fallback(fallbacks) => anyhow::bail!("unexpected fallbacks: {fallbacks:?}"),
-        }
-
-        // Capability gates report every ineligible entry and reason without invoking compile.
-        let cap_progs = vec![
-            test_program("surface_ok", None, false, false),
-            test_program("surface_aov", Some("aov_fn"), false, false),
-            test_program("surface_lit_trace", None, true, true),
-        ];
-        let cap_entries = vec!["ok_prog".to_owned(), "aov_prog".to_owned(), String::new()];
-        let compile_called = std::sync::atomic::AtomicBool::new(false);
-        match lower_material_vm(&cap_progs, &cap_entries, |_| {
-            compile_called.store(true, std::sync::atomic::Ordering::Release);
-            Ok(dummy_vm_program())
-        }) {
-            VmLowering::Lowered(_) => anyhow::bail!("expected capability fallback"),
-            VmLowering::Fallback(fallbacks) => {
-                assert!(!compile_called.load(std::sync::atomic::Ordering::Acquire));
-                assert_eq!(
-                    fallbacks,
-                    vec![
-                        VmNativeFallback {
-                            entry: "aov_prog".to_owned(),
-                            kind: VmFallbackKind::UnsupportedCapability,
-                            reason: "writes_aovs".to_owned(),
-                        },
-                        VmNativeFallback {
-                            entry: "surface_lit_trace".to_owned(),
-                            kind: VmFallbackKind::UnsupportedCapability,
-                            reason: "uses_lit, uses_trace".to_owned(),
-                        },
-                    ]
-                );
-            }
-        }
-
-        // Compile failures record every failing entry and error reason rather than stopping at the first.
-        let compile_progs = vec![
-            test_program("surface_good", None, false, false),
-            test_program("surface_bad_1", None, false, false),
-            test_program("surface_bad_2", None, false, false),
-        ];
-        let compile_entries = vec!["good_mat".to_owned(), "bad_one".to_owned(), "bad_two".to_owned()];
-        match lower_material_vm(&compile_progs, &compile_entries, |p| match p.surface.as_str() {
-            "surface_bad_1" => anyhow::bail!("unsupported op foo"),
-            "surface_bad_2" => anyhow::bail!("working set overflow"),
-            _ => Ok(dummy_vm_program()),
-        }) {
-            VmLowering::Lowered(_) => anyhow::bail!("expected compile-error fallback"),
-            VmLowering::Fallback(fallbacks) => {
-                assert_eq!(
-                    fallbacks,
-                    vec![
-                        VmNativeFallback {
-                            entry: "bad_one".to_owned(),
-                            kind: VmFallbackKind::CompileError,
-                            reason: "unsupported op foo".to_owned(),
-                        },
-                        VmNativeFallback {
-                            entry: "bad_two".to_owned(),
-                            kind: VmFallbackKind::CompileError,
-                            reason: "working set overflow".to_owned(),
-                        },
-                    ]
-                );
-                let serialized = serde_json::to_value(&fallbacks)?;
-                assert_eq!(
-                    serialized,
-                    json!([
-                        {"entry": "bad_one", "kind": "compile_error", "reason": "unsupported op foo"},
-                        {"entry": "bad_two", "kind": "compile_error", "reason": "working set overflow"}
-                    ])
-                );
-            }
-        }
         Ok(())
     }
 }

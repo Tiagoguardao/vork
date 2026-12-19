@@ -243,14 +243,17 @@ float3 transmission_radiance<V:IVariant,O:ITransmission,P:IProgram>(Varying v,Su
         var transmitted_scene=float3(0.);
         var found=false;
 #ifndef VORK_NO_SCREEN_REFRACTION
-        if ((frame.environment_links.w&1u)==0u && O.has_receivers()) {
+        if ((frame.environment_links.w&1u)==0u && O.has_receivers()
+            && (c.geometry_thin_walled || frame.environment_links.z > 0u)) {
             var hit=TransmissionHit(float2(0.),false,0.);
             var hit_world=exit;
+#ifndef VORK_NO_SOLID_TRANSMISSION_BOUNCES
             if (V.has_solid_transmission && !c.geometry_thin_walled && escaped) {
                 hit=transmission_hit<O>(exit,out_dir);
                 hit_world=exit+out_dir*hit.distance;
             }
             if (interior_hit.found) {hit=interior_hit;hit_world=interior_world;}
+#endif
             if (!hit.found && (c.geometry_thin_walled || (local_fallback && escaped && dot(out_dir,-view)>0.))) {
                 // Thin sheets follow the camera ray. Staged solid refraction can
                 // also use that ray on a forward miss. Both need a receiver

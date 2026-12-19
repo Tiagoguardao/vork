@@ -24,6 +24,7 @@ pub(crate) struct Native {
     pub work_limit: Option<u32>,
     pub point_work: u32,
     pub world_only: bool,
+    pub has_world: bool,
     pub tracking: bool,
     pub spatial_majorants: bool,
     pub sampled_error: Option<String>,

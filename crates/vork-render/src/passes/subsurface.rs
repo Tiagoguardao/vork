@@ -74,7 +74,7 @@ impl Resources {
         slots: &wgpu::Buffer,
         shader_errors: &wgpu::Buffer,
         records: &wgpu::Buffer,
-        receiver: Option<&wgpu::TextureView>,
+        receiver: Option<&(wgpu::TextureView,wgpu::Buffer)>,
         recorder: &mut graph::Recorder,
     ) -> Result<Self> {
         let d = &r.device;
@@ -107,18 +107,16 @@ impl Resources {
         // Nine FP32 sums per retained receiver only when the integral spans
         // dispatches. Camera and refraction receivers reuse the same scratch.
         let sums=u64::from(vork_slang::renderer_registry::REG_SUBSURFACE_ACCUMULATION_WORDS);
-        let bytes=if ranges.len()>1 {records.size()/if receiver.is_some() {2} else {1}/u64::from(constants::VISIBILITY_DIFFUSION_WORDS)*sums} else {sums*4};
+        let bytes=if ranges.len()>1 {records.size()/u64::from(constants::VISIBILITY_DIFFUSION_WORDS)*sums} else {sums*4};
         gpu_memory::storage_binding(&d.limits(),"diffusion accumulation",bytes, "reduce resolution or request fewer samples")?;
         let accumulation=s.transients.buffer(d,"diffusion accumulation",bytes,wgpu::BufferUsages::STORAGE);
-        let dispatch = |offset, color: &wgpu::TextureView, ambient: &wgpu::TextureView| {
+        let dispatch = |records: &wgpu::Buffer, color: &wgpu::TextureView, ambient: &wgpu::TextureView| {
             ranges.iter().enumerate().map(|(index,_)| {
                 let bind=d.create_bind_group(&wgpu::BindGroupDescriptor {
                     label:Some("Burley diffusion batch"), layout:&compute_layout, entries:&[
                         entry(0,uniform.as_entire_binding()),
                         entry(1,slots.as_entire_binding()),
-                        entry(2,wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer:records,offset,size:receiver.map(|_|std::num::NonZeroU64::new(records.size()/2).unwrap()),
-                        })),
+                        entry(2,records.as_entire_binding()),
                         entry(3,wgpu::BindingResource::TextureView(color)),
                         entry(4,wgpu::BindingResource::TextureView(ambient)),
                         entry(5,wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -131,8 +129,8 @@ impl Resources {
                 graph::Dispatch::new(&pipeline,bind,[w.div_ceil(8),h.div_ceil(8),1])
             }).collect::<Vec<_>>()
         };
-        let mut dispatches=dispatch(0,&correction,&ambient_correction);
-        let receiver = receiver.map(|source| {
+        let mut dispatches=dispatch(records,&correction,&ambient_correction);
+        let receiver = receiver.map(|(source, capture)| {
             let color = target(
                 "subsurface receiver correction",
                 wgpu::TextureFormat::Rgba16Float,
@@ -143,7 +141,7 @@ impl Resources {
                 wgpu::TextureFormat::Rgba16Float,
                 wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
             );
-            dispatches.extend(dispatch(records.size()/2,&color,&ambient));
+            dispatches.extend(dispatch(capture,&color,&ambient));
             let (_, composite) = pipelines_for_receiver(r, s.pipelines.raster_samples, true);
             let bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("opaque receiver diffusion correction"),

@@ -128,13 +128,13 @@ public float light_tree_probability(StructuredBuffer<LightTreeNode> nodes, uint 
 // Independent uniform coordinates in [0,1): x chooses the source, y chooses
 // the strategy. Do not split x to choose the strategy: that drops source bits.
 // Empty tree returns probability zero, leaf MAX.
-public LightTreePick light_tree_pick<I:ILightTreeImportance>(StructuredBuffer<LightTreeNode> nodes, uint node_count, I importance, float2 u, float uniform_mix = REG_LIGHT_TREE_UNIFORM_MIX) {
+public LightTreePick light_tree_pick<I:ILightTreeImportance>(StructuredBuffer<LightTreeNode> nodes, uint node_count, I importance, float2 u, float uniform_mix = REG_LIGHT_TREE_UNIFORM_MIX, uint root=0u) {
     LightTreePick result = {}; result.leaf = 0xffffffffu;
     if (node_count == 0u) return result;
-    uint node = 0u; float probability = 1.;
+    uint node = root; float probability = 1.;
     float choice = clamp(u.x,0.,(1. - REG_FP32_EPSILON * .5));
     bool uniform = u.y < uniform_mix;
-    uint rank = min(uint(choice * float(nodes[0].links.w)), nodes[0].links.w-1u);
+    uint rank = min(uint(choice * float(nodes[root].links.w)), nodes[root].links.w-1u);
     for(uint depth=0u;nodes[node].links.x!=0xffffffffu;depth++) {
         if(loop_exhausted(depth,REG_LIGHT_TREE_MAX_DEPTH,REG_LOOP_SITE_LIGHT_CHILDREN)) return result;
         uint2 children = nodes[node].links.xy;
@@ -158,7 +158,7 @@ public LightTreePick light_tree_pick<I:ILightTreeImportance>(StructuredBuffer<Li
     }
     result.kind=nodes[node].source.x; result.identity=nodes[node].source.y;
     result.leaf=node;
-    result.probability=uniform_mix / float(nodes[0].links.w)
+    result.probability=uniform_mix / float(nodes[root].links.w)
         + (1. - uniform_mix) * probability;
     return result;
 }
@@ -166,4 +166,29 @@ public LightTreePick light_tree_pick(StructuredBuffer<LightTreeNode> nodes, uint
     PointLightImportance importance;
     importance.point = point;
     return light_tree_pick<PointLightImportance>(nodes, node_count, importance, u);
+}
+
+// Distribute simultaneous connections over disjoint subtrees. Even a dim
+// emitter can be the only unoccluded source on a backlit receiver.
+public LightTreePick light_tree_pick_stratum(StructuredBuffer<LightTreeNode> nodes, uint node_count,
+    float3 point, float2 u, uint ordinal, uint budget) {
+    PointLightImportance importance;
+    importance.point=point;
+    var root=0u;
+    for(uint depth=0u;;depth++) {
+        if(budget<=1u) break;
+        if(loop_exhausted(depth,REG_LIGHT_TREE_MAX_DEPTH,REG_LOOP_SITE_LIGHT_CHILDREN)) break;
+        let children=nodes[root].links.xy;
+        if(loop_invalid_index(max(children.x,children.y),node_count,REG_LOOP_SITE_LIGHT_CHILDREN)) break;
+        let left=nodes[children.x];let right=nodes[children.y];
+        let desired=uint(round(float(budget)*importance.branch(left,right)));
+        let minimum=budget-min(budget-1u,right.links.w);
+        let left_count=clamp(desired,minimum,min(budget-1u,left.links.w));
+        if(ordinal<left_count) {
+            root=children.x;budget=left_count;
+        } else {
+            root=children.y;ordinal-=left_count;budget-=left_count;
+        }
+    }
+    return light_tree_pick<PointLightImportance>(nodes,node_count,importance,u,REG_LIGHT_TREE_UNIFORM_MIX,root);
 }

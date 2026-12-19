@@ -941,8 +941,6 @@ pub(crate) struct SecondaryWavefront {
 pub(crate) struct Dispatch {
     #[cfg(not(target_os="macos"))]
     pub(crate) native_dispatch: Option<[u32; 3]>,
-    #[cfg(not(target_os="macos"))]
-    pub(crate) fallback_dispatch: Option<[u32; 3]>,
     #[cfg(target_os="macos")]
     pub(crate) metal_args: Option<(wgpu::ComputePipeline, wgpu::BindGroup, wgpu::Buffer)>,
     path_position: Option<(usize,u32,usize,bool)>,
@@ -975,7 +973,7 @@ fn path_stage_ready(mode: Option<u32>, specialized: bool, ready_mask: u64) -> bo
 impl Dispatch {
     pub(crate) fn path_trace(executable: TraceVariant,
         bind: wgpu::BindGroup, material: wgpu::BindGroup, hits: wgpu::BindGroup, offset: u32, pixels: [u32; 3]) -> Self {
-        Self { #[cfg(target_os="macos")] metal_args:None, #[cfg(not(target_os="macos"))] native_dispatch:None, #[cfg(not(target_os="macos"))] fallback_dispatch:None, path_position:None, pipeline: None, variant: None, wavefront: None, resolve_bind: None, trace: Some(executable), bind, groups: pixels,
+        Self { #[cfg(target_os="macos")] metal_args:None, #[cfg(not(target_os="macos"))] native_dispatch:None, path_position:None, pipeline: None, variant: None, wavefront: None, resolve_bind: None, trace: Some(executable), bind, groups: pixels,
             dynamic_offset: Some(offset), material: Some(material), hits: Some(hits), read_table: None, color_only: true, label: None }
     }
 
@@ -1017,11 +1015,7 @@ impl Dispatch {
     #[cfg(not(target_os="macos"))]
     fn path_trace_launch(&self, dims: [u32; 3], specialized: bool) -> wgpu::hal::PathTraceLaunch {
         let trace = self.trace.as_ref().unwrap();
-        let dimensions = if trace.uses_fallback(specialized) {
-            self.fallback_dispatch.or(self.native_dispatch)
-        } else {
-            self.native_dispatch
-        }.unwrap_or(dims);
+        let dimensions = self.native_dispatch.unwrap_or(dims);
         wgpu::hal::PathTraceLaunch {
             pipeline: trace.current(specialized).clone(),
             offset: self.dynamic_offset.unwrap(),
@@ -1141,7 +1135,7 @@ impl Dispatch {
         groups: [u32; 3],
     ) -> Self {
         Self {
-            #[cfg(target_os="macos")] metal_args:None, #[cfg(not(target_os="macos"))] native_dispatch:None, #[cfg(not(target_os="macos"))] fallback_dispatch:None,
+            #[cfg(target_os="macos")] metal_args:None, #[cfg(not(target_os="macos"))] native_dispatch:None,
             path_position: None,
             pipeline: Some(pipeline.clone()),
             trace: None,
@@ -1343,13 +1337,6 @@ fn stream_wavefront_safety_bound(total_work: u64, capacity: u32, scheduled_round
     usize::try_from(max_refills.saturating_add(1).saturating_mul(rounds)).unwrap_or(usize::MAX)
 }
 
-/// Poll interval in wavefront rounds while a background VM -> native swap is
-/// still compiling, sized from the measured per-round wall time so long VM
-/// frames adopt native within ~1 target budget without over-polling fast ones.
-fn vm_poll_rounds(round_ms: f64) -> usize {
-    ((crate::raster_budget::TARGET_MS / round_ms.max(1.0)).ceil() as usize).clamp(1, 16)
-}
-
 /// Drive streaming wavefront batches until the observed drain predicate
 /// (`active == 0 && cursor >= total_work`) holds, keeping the pacing predictor
 /// independent of the completion decision. Returns a device diagnostic if the
@@ -1362,7 +1349,7 @@ fn drive_stream_wavefront_capped(
     scheduled_rounds: usize,
     initial_check: usize,
     catcher_refill: bool,
-    mut run_batch: impl FnMut(usize, usize) -> Result<Option<(u64, u32, Option<usize>)>>,
+    mut run_batch: impl FnMut(usize, usize) -> Result<Option<(u64, u32)>>,
 ) -> Result<Option<usize>> {
     if total_work == 0 {
         return Ok(Some(0));
@@ -1382,7 +1369,7 @@ fn drive_stream_wavefront_capped(
             next_check = next_check.min(iter.saturating_add(stall_rounds - iter % stall_rounds));
         }
         let target = next_check.min(safety_bound).max(iter.saturating_add(1)).min(safety_bound);
-        let Some((cursor, active, max_step)) = run_batch(iter, target)? else {
+        let Some((cursor, active)) = run_batch(iter, target)? else {
             return Ok(None);
         };
         iter = target;
@@ -1408,10 +1395,7 @@ fn drive_stream_wavefront_capped(
                  scheduled_rounds {stall_rounds})"
             )));
         }
-        let mut step = estimate_stream_step(iter, cursor, total_work, active, capacity).max(1);
-        if let Some(cap) = max_step {
-            step = step.min(cap.max(1));
-        }
+        let step = estimate_stream_step(iter, cursor, total_work, active, capacity).max(1);
         next_check = iter.saturating_add(step);
     }
 }
@@ -1426,7 +1410,7 @@ fn drive_stream_wavefront(
 ) -> Result<usize> {
     drive_stream_wavefront_capped(total_work, capacity, scheduled_rounds, initial_check, false, |start, target| {
         let (cursor, active) = run_batch(start, target)?;
-        Ok(Some((cursor, active, None)))
+        Ok(Some((cursor, active)))
     }).map(|rounds| rounds.expect("uninterrupted test batch"))
 }
 
@@ -2230,7 +2214,6 @@ pub(crate) fn encode_view(
     step: &Step,
     r: &crate::Renderer,
     segments: &mut crate::command_finish::Segments,
-    path: Option<&crate::passes::path::Pipeline>,
 ) -> Result<()> {
     if step.pass==Pass::Reflections && f.decoupled.as_ref().is_some_and(|v|v.packets) {return Ok(());}
     let split = step.separates();
@@ -2272,10 +2255,7 @@ pub(crate) fn encode_view(
                 let total_work = stream.pixel_count * planes as u64;
                 if total_work > 0 {
                     let specialized = !f.variants_pending();
-                    let vm_mask = path.map_or(0, crate::passes::path::Pipeline::vm_stage_mask);
-                    let allow_vm_swap = !f.nominal_sample && f.sample_count > 1 && vm_mask != 0;
-                    let mut ready_mask = f.path_ready_mask;
-                    let vm_pending = |mask: u64| allow_vm_swap && (mask & vm_mask) != vm_mask;
+                    let ready_mask = f.path_ready_mask;
                     if !f.nominal_sample && let Some(photon) = &stream.photon
                         && (feedback.direct_accumulate || f.sample_index % photon.interval == 0)
                     {
@@ -2347,12 +2327,6 @@ pub(crate) fn encode_view(
                             observation.snapshot_map(r, encoder, photon, true);
                         }
                         feedback.probe.0.lock().unwrap().observe_photon_drain(drained_iter);
-                        if vm_pending(ready_mask) && let Some(path) = path {
-                            let next = path.ready_stage_mask();
-                            if (next & vm_mask) == vm_mask {
-                                ready_mask = next;
-                            }
-                        }
                     }
                     feedback.clear_direct_buffers(encoder, f);
                     // The light map lives across all windows of this logical batch.
@@ -2383,7 +2357,7 @@ pub(crate) fn encode_view(
                                 encoder, r, segments, test,
                             )?;
                         }
-                        if !stream.needs_refill && stream.scheduled_rounds <= ZERO_REFILL_NO_POLL_ROUNDS && !vm_pending(ready_mask) {
+                        if !stream.needs_refill && stream.scheduled_rounds <= ZERO_REFILL_NO_POLL_ROUNDS {
                             let rounds = stream.scheduled_rounds.max(1);
                             let iter_est_ms = (f64::from(stream.capacity) * 0.000005)
                                 .max(0.5)
@@ -2447,11 +2421,6 @@ pub(crate) fn encode_view(
                                     .min(crate::raster_budget::TARGET_MS * 0.5);
                                 (predicted, est)
                             };
-                            let initial_check = if vm_pending(ready_mask) {
-                                initial_check.min(2)
-                            } else {
-                                initial_check
-                            };
                             let mut wave_iter = 0usize;
                             let mut first_resume = None;
                             let Some(drained_iter) = drive_stream_wavefront_capped(
@@ -2485,7 +2454,7 @@ pub(crate) fn encode_view(
                                         wave_iter += 1;
                                     }
                                     if !stream.needs_refill && stream.catcher.is_none() && target >= stream.scheduled_rounds {
-                                        return Ok(Some((total_work, 0, None)));
+                                        return Ok(Some((total_work, 0)));
                                     }
                                     let (cursor, active, catcher_count) = feedback.stream_status(
                                         stream, wave_iter % 2, total_work, encoder, r, segments,
@@ -2498,21 +2467,10 @@ pub(crate) fn encode_view(
                                     } else {
                                         iter_est_ms
                                     };
-                                    let was_vm_pending = vm_pending(ready_mask);
-                                    if was_vm_pending && let Some(path) = path {
-                                        let next = path.ready_stage_mask();
-                                        if (next & vm_mask) == vm_mask {
-                                            ready_mask = next;
-                                            iter_est_ms = (f64::from(stream.capacity) * 0.00002)
-                                                .max(1.0)
-                                                .min(crate::raster_budget::TARGET_MS * 0.5);
-                                        }
-                                    }
-                                    if !was_vm_pending && target > batch_start {
+                                    if target > batch_start {
                                         iter_est_ms = round_ms.clamp(0.1, crate::raster_budget::TARGET_MS * 0.5);
                                         feedback.probe.0.lock().unwrap().stream_iter_ms = Some(iter_est_ms);
                                     }
-                                    let max_step = vm_pending(ready_mask).then(|| vm_poll_rounds(round_ms));
                                     if !f.nominal_sample
                                         && active == 0
                                         && let Some(catcher) = &stream.catcher
@@ -2550,10 +2508,10 @@ pub(crate) fn encode_view(
                                             // Replay releases the pins. Resume scans the entire
                                             // idle pool, including finished non-catcher slots.
                                             let admitted = u64::from(stream.capacity).min(total_work - cursor);
-                                            return Ok(Some((cursor + admitted, admitted as u32, max_step)));
+                                            return Ok(Some((cursor + admitted, admitted as u32)));
                                         }
                                     }
-                                    Ok(Some((cursor, active, max_step)))
+                                    Ok(Some((cursor, active)))
                                 },
                             )? else { return Ok(()); };
                             // A partial window is a poor predictor for the next full one.
@@ -3478,12 +3436,12 @@ mod tests {
         let mut ready = lifetime;
         let drained = drive_stream_wavefront_capped(work, capacity, lifetime, bound, true, |_, end| {
             if end < ready {
-                return Ok(Some((cursor, 1, None)));
+                return Ok(Some((cursor, 1)));
             }
             let admitted = (work - cursor).min(u64::from(capacity));
             cursor += admitted;
             ready = end + lifetime;
-            Ok(Some((cursor, admitted as u32, None)))
+            Ok(Some((cursor, admitted as u32)))
         })?;
         assert_eq!(drained, Some(bound));
         Ok(())
@@ -3589,43 +3547,7 @@ mod tests {
     #[test]
     fn interrupted_stream_batch_exits_at_the_stall_check() -> Result<()> {
         assert_eq!(drive_stream_wavefront_capped(12, 8, 4, 4, false, |_, _| Ok(None))?, None);
-        assert!(drive_stream_wavefront_capped(12, 8, 4, 4, false, |_, _| Ok(Some((4, 0, None)))).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn stream_wavefront_vm_pacing_caps_batches_until_native_swap_then_unthrottles() -> Result<()> {
-        assert_eq!(vm_poll_rounds(1200.0), 1);
-        assert_eq!(vm_poll_rounds(50.0), 8);
-        assert_eq!(vm_poll_rounds(5.0), 16);
-
-        let capacity = 350_000u32;
-        let total_work = 1920u64 * 1080 * 64;
-        let r = 8usize;
-        let rate_per_round = u64::from(capacity) / 4;
-        let mut cursor = u64::from(capacity);
-        let mut vm_pending = true;
-        let mut batches = Vec::new();
-        let drained = drive_stream_wavefront_capped(total_work, capacity, r, 2, false, |start, target| {
-            batches.push((start, target, vm_pending));
-            let rounds = (target - start) as u64;
-            cursor = cursor.saturating_add(rounds.saturating_mul(rate_per_round));
-            let active = if cursor >= total_work + rate_per_round * 2 { 0 } else { capacity / 2 };
-            // Simulate background native compilation finishing after the second VM poll.
-            if batches.len() == 2 {
-                vm_pending = false;
-            }
-            let max_step = vm_pending.then(|| vm_poll_rounds(1000.0));
-            Ok(Some((cursor.min(total_work), active, max_step)))
-        })?;
-        // First two batches ran capped while VM was pending (2 rounds, then 1 round);
-        // once native became ready, the next batch jumped to the full unpaced step.
-        assert_eq!(batches[0], (0, 2, true));
-        assert_eq!(batches[1], (2, 3, true));
-        assert!(!batches[2].2, "third batch must observe native swap");
-        assert!(batches[2].1 - batches[2].0 > 32, "post-swap batch must resume full geometric step, got {:?}", batches[2]);
-        assert!(drained.unwrap() > 300);
-        assert!(batches.len() <= 10, "post-swap convergence should stay fast, took {} batches", batches.len());
+        assert!(drive_stream_wavefront_capped(12, 8, 4, 4, false, |_, _| Ok(Some((4, 0)))).is_err());
         Ok(())
     }
 }

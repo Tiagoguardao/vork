@@ -611,19 +611,26 @@ impl Bindings {
 }
 
 type Dispatches = Vec<crate::graph::Dispatch>;
-type AdaptiveBuilder = Box<dyn Fn(usize, u32, u32) -> Option<AdaptiveChunk> + Send + Sync>;
+type AdaptiveBuilder = Box<dyn Fn(usize, u32, u32, Option<f64>) -> Option<AdaptiveChunk> + Send + Sync>;
 
 pub(crate) struct AdaptiveChunk {
+    /// Work per physical workgroup, including the short final sample batch.
+    pub(crate) weight: u32,
     pub(crate) dispatch: crate::graph::Dispatch,
     pub(crate) next_range: usize,
     pub(crate) next_offset: u32,
     pub(crate) phase_boundary: bool,
+    pub(crate) repeats_pixels: bool,
 }
 
 fn adaptive_groups(rate: f64, target_ms: f64, min_groups: u32, max_groups: u32) -> u32 {
+    let target = (target_ms / rate.max(1e-6)) as u32;
+    dispatch_groups(target, min_groups, max_groups)
+}
+
+fn dispatch_groups(target: u32, min_groups: u32, max_groups: u32) -> u32 {
     let min_groups = min_groups.max(1);
     let max_groups = max_groups.max(min_groups);
-    let target = (target_ms / rate.max(1e-6)) as u32;
     if target >= max_groups {
         return max_groups;
     }
@@ -642,11 +649,15 @@ pub(crate) struct PacerPolicy {
     /// may calibrate and ramp up quickly instead of guarding against empty sky.
     homogeneous: bool,
     worst_rate: f64,
+    // Beauty must cover every band before replacing the whole-image pilot.
+    // Start afresh each pass so a past peak cannot ratchet the cost upward.
+    beauty_peak: Option<f64>,
     /// Worst per-group rate observed at `current_groups` (reset when `current_groups`
     /// changes so fixed single-pixel tail latency at small cold-start chunks does not
     /// prevent ramping up to larger, higher-throughput chunks or poison warm frames).
     current_size_rate: f64,
     heavy_seen: bool,
+    grouped: bool,
     current_groups: u32,
     min_groups: u32,
     max_groups: u32,
@@ -691,8 +702,10 @@ impl PacerPolicy {
             calibrated: measured_budget,
             homogeneous,
             worst_rate,
+            beauty_peak: None,
             current_size_rate: worst_rate,
             heavy_seen: false,
+            grouped: false,
             current_groups,
             min_groups,
             max_groups,
@@ -716,6 +729,10 @@ impl PacerPolicy {
         self.current_groups
     }
 
+    fn exceeds_submission(&self, open: u32, tile: u32) -> bool {
+        self.grouped && tile > self.current_groups.saturating_sub(open)
+    }
+
     fn set_groups(&mut self, next: u32) {
         if next != self.current_groups {
             self.current_groups = next;
@@ -735,6 +752,9 @@ impl PacerPolicy {
             // the live pacer instead of taking the unpaced fast path.
             return avg_rate;
         }
+        if let Some(peak) = self.beauty_peak {
+            return avg_rate.max(peak);
+        }
         if self.current_size_rate > 0. {
             avg_rate.max(self.current_size_rate)
         } else {
@@ -745,6 +765,9 @@ impl PacerPolicy {
     fn observe(&mut self, groups: u32, serialized_ms: f64) {
         if let Some(rate) = DispatchGroups::cost(groups, serialized_ms) {
             self.worst_rate = self.worst_rate.max(rate);
+            if let Some(peak) = &mut self.beauty_peak {
+                *peak = peak.max(rate);
+            }
             if groups == self.current_groups {
                 self.current_size_rate = self.current_size_rate.max(rate);
             }
@@ -805,7 +828,9 @@ impl PacerPolicy {
                 let half = if groups.is_power_of_two() { groups / 2 } else { 1u32 << groups.ilog2() };
                 let next = half.max(floor);
                 if next < self.current_groups {
-                    self.pending_shrink = Some((groups, serialized_ms));
+                    // A smaller batch can contain different tiles. Its duration
+                    // cannot establish a fixed latency floor for the previous batch.
+                    self.pending_shrink = (!self.grouped).then_some((groups, serialized_ms));
                     self.set_groups(next);
                     self.tail_floor_groups = self.tail_floor_groups.min(next);
                 }
@@ -1089,7 +1114,7 @@ pub(crate) struct Work {
     groups: u32,
     cold_ms: f64,
     separate: bool,
-    ceiling_hint: Option<(Budget, f64)>,
+    ceiling_hint: Option<(Budget, f64, u64)>,
 }
 
 impl Work {
@@ -1105,14 +1130,14 @@ impl Work {
     /// Cap single-submission workgroups from a preceding pass's measured rate
     /// (e.g. GI pilots bounding GI beauty on Metal so easy top rows cannot ramp
     /// above a mid-frame complexity spike the pilots already observed, #6107).
-    pub(crate) fn with_ceiling_hint(mut self, source: Budget, scale: f64) -> Self {
-        self.ceiling_hint = Some((source, scale));
+    pub(crate) fn with_ceiling_hint(mut self, source: Budget, scale: f64, total_groups: u64) -> Self {
+        self.ceiling_hint = Some((source, scale, total_groups));
         self
     }
 
     pub(crate) fn adaptive(
         groups: u32, total_groups: u32, budget: Budget, cold_ms: f64, separate: bool,
-        build_chunk: impl Fn(usize, u32, u32) -> Option<AdaptiveChunk> + Send + Sync + 'static,
+        build_chunk: impl Fn(usize, u32, u32, Option<f64>) -> Option<AdaptiveChunk> + Send + Sync + 'static,
     ) -> Self {
         Self {
             source: WorkSource::Adaptive { total_groups, build_chunk: Box::new(build_chunk) },
@@ -1124,11 +1149,43 @@ impl Work {
         }
     }
 
-    fn effective_max_groups(&self, segments: &crate::command_finish::Segments) -> u32 {
-        let Some((hint, scale)) = &self.ceiling_hint else { return self.groups; };
-        let Some(rate) = segments.effective_budget_rate(hint) else { return self.groups; };
-        let cap = adaptive_groups(rate * scale, PACED_CHUNK_TARGET_MS, MIN_GROUPS, self.groups);
-        self.groups.min(cap)
+    // Live feedback times the entire submission. Grouped beauty work can
+    // spend the submission budget even when a tile fills it on its own.
+    // Separately submitted tiles keep the individual dispatch target.
+    fn pacing_target_ms(&self) -> f64 {
+        if self.ceiling_hint.is_some() && !self.separate { DISPATCH_TARGET_MS } else { PACED_CHUNK_TARGET_MS }
+    }
+
+    // The pacer observes a whole submission. Its limit can span multiple
+    // scratch tiles, even though each individual dispatch must still fit.
+    fn level_policy(&self, rate: Option<f64>, tile: u32, submission: Option<u32>) -> PacerPolicy {
+        let mut policy = PacerPolicy::new_with_rate(rate, self.cold_ms, self.pacing_target_ms(),
+            MIN_GROUPS, submission.unwrap_or(tile), false);
+        policy.grouped = submission.is_some();
+        if self.ceiling_hint.is_some() {
+            policy.beauty_peak = Some(0.);
+        }
+        policy
+    }
+
+    // A wavefront's scratch capacity can already limit each dispatch to a
+    // small tile. The pilot still bounds how many such tiles can be submitted
+    // together, even when none of them needs further subdivision.
+    fn group_limits(&self, segments: &crate::command_finish::Segments) -> (u32, Option<u32>) {
+        let ceiling = self.ceiling_hint.as_ref().and_then(|(hint, scale, total_groups)| {
+            // A completed beauty pass directly measures the quantity the
+            // pilot predicts, including spatial peaks on slow passes. Paced
+            // work uses queue completion times even without query support.
+            let rate = match segments.effective_budget_rate(&self.budget) {
+                Some(rate) if rate * (*total_groups as f64) <= TARGET_MS => return None,
+                Some(rate) => rate,
+                None => segments.effective_budget_rate(hint).unwrap_or(self.cold_ms) * scale,
+            };
+            Some(((self.pacing_target_ms() / rate.max(1e-6)) as u32).max(MIN_GROUPS))
+        });
+        let tile = ceiling.map_or(self.groups, |limit| dispatch_groups(limit, MIN_GROUPS, self.groups));
+        // Separate dispatches already get their own submission boundary.
+        (tile.min(self.groups), if self.separate { None } else { ceiling })
     }
 
     pub(crate) fn encode(
@@ -1154,23 +1211,25 @@ impl Work {
                 // A warm pass can fit the frame budget while still needing
                 // several dispatches. Only live feedback depends on streaming.
                 let policy = self.adaptive_policy(effective);
+                // Keep the sample partition fixed until this packet finishes.
+                let build_chunk = |i, offset, limit| build_chunk(i, offset, limit, effective);
                 if use_pacer {
-                    return self.encode_adaptive_paced(r, encoder, segments, label, specialized, policy, build_chunk.as_ref());
+                    return self.encode_adaptive_paced(r, encoder, segments, label, specialized, policy, &build_chunk);
                 }
                 let chunk_groups = policy.chunk_groups();
                 let mut dispatches = Vec::new();
                 let mut cursor = (0usize, 0u32);
                 while let Some(chunk) = build_chunk(cursor.0, cursor.1, chunk_groups) {
-                    dispatches.push(chunk.dispatch);
+                    dispatches.push((chunk.dispatch, chunk.weight));
                     cursor = (chunk.next_range, chunk.next_offset);
                 }
                 let split = dispatches.len() > 1;
-                let refs: Vec<&crate::graph::Dispatch> = dispatches.iter().collect();
+                let refs: Vec<_> = dispatches.iter().map(|(d, weight)| (d, *weight)).collect();
                 self.encode_unpaced(r, encoder, segments, label, specialized, &refs, split, unit_ms, pass_ms, Some(chunk_groups));
                 Ok(())
             }
             WorkSource::Levels { levels, build } => {
-                let max_groups = self.effective_max_groups(segments);
+                let (max_groups, submission_groups) = self.group_limits(segments);
                 let budget = Budget::groups_for_rate(unit_ms).min(max_groups).max(MIN_GROUPS);
                 let split = self.groups > budget;
                 let full = self.groups.max(MIN_GROUPS).next_power_of_two().ilog2();
@@ -1191,10 +1250,10 @@ impl Work {
                     );
                 }
                 if use_pacer {
-                    return self.encode_levels_paced(r, encoder, segments, label, specialized, effective, max_groups, levels, build.as_ref(), full, units.len());
+                    return self.encode_levels_paced(r, encoder, segments, label, specialized, effective, max_groups, submission_groups, levels, build.as_ref(), full, units.len());
                 }
-                let dispatches: Vec<&crate::graph::Dispatch> = units.iter().flatten().collect();
-                self.encode_unpaced(r, encoder, segments, label, specialized, &dispatches, split, unit_ms, pass_ms, None);
+                let dispatches: Vec<_> = units.iter().flatten().map(|d| (d, 1)).collect();
+                self.encode_unpaced(r, encoder, segments, label, specialized, &dispatches, split, unit_ms, pass_ms, submission_groups);
                 Ok(())
             }
         }
@@ -1203,7 +1262,7 @@ impl Work {
     fn encode_unpaced(
         &self, r: &Renderer, encoder: &mut wgpu::CommandEncoder,
         segments: &mut crate::command_finish::Segments, label: &'static str, specialized: bool,
-        dispatches: &[&crate::graph::Dispatch], split: bool, unit_ms: f64, pass_ms: f64, submission_groups: Option<u32>,
+        dispatches: &[(&crate::graph::Dispatch, u32)], split: bool, unit_ms: f64, pass_ms: f64, submission_groups: Option<u32>,
     ) {
         let dispatch_label = |index: usize, dispatch: &crate::graph::Dispatch| -> String {
             if let Some(dlabel) = &dispatch.label {
@@ -1213,25 +1272,27 @@ impl Work {
             }
         };
         if self.separate && !split {
-            let first_label = dispatches.first().map(|d| dispatch_label(0, d));
+            let first_label = dispatches.first().map(|(d, _)| dispatch_label(0, d));
             crate::command_finish::submission_boundary_labeled(r, encoder, segments, first_label.as_deref());
         }
         let mut measurements = Measurements::new(label);
-        if !split && !self.separate && pass_ms <= TARGET_MS {
-            let total_groups: u32 = dispatches.iter().map(|d| d.workgroups()).sum();
+        if !split && !self.separate && pass_ms <= TARGET_MS
+            && let Some(total_groups) = dispatches.iter().try_fold(0u32, |n, d| n.checked_add(d.0.workgroups().checked_mul(d.1)?))
+            && submission_groups.is_none_or(|limit| total_groups <= limit)
+        {
             segments.admit_labeled(r, encoder, pass_ms, Some(label));
             let writes = measurements.writes(r, &self.budget, total_groups);
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(label), timestamp_writes: writes,
             });
-            for dispatch in dispatches {
+            for (dispatch, _) in dispatches {
                 dispatch.encode_raster(&mut pass, specialized);
             }
         } else {
             let mut open_groups = 0u32;
-            for (index, dispatch) in dispatches.iter().enumerate() {
+            for (index, &(dispatch, weight)) in dispatches.iter().enumerate() {
                 let dlabel = dispatch_label(index, dispatch);
-                let groups = dispatch.workgroups();
+                let groups = dispatch.workgroups() * weight;
                 let ms = unit_ms * f64::from(groups);
                 // A Vulkan recording cut alone can be merged at submission.
                 // Preserve the adaptive batch size even without live feedback.
@@ -1243,7 +1304,7 @@ impl Work {
                 }
                 segments.admit_labeled(r, encoder, ms, Some(&dlabel));
                 open_groups = open_groups.saturating_add(groups);
-                let writes = measurements.writes(r, &self.budget, dispatch.workgroups());
+                let writes = measurements.writes(r, &self.budget, groups);
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some(&dlabel), timestamp_writes: writes,
                 });
@@ -1280,7 +1341,7 @@ impl Work {
             let Some(chunk) = build_chunk(cursor.0, cursor.1, chunk_groups) else {
                 break;
             };
-            let dispatch_groups = chunk.dispatch.workgroups();
+            let dispatch_groups = chunk.dispatch.workgroups() * chunk.weight;
             let dispatch_est_ms = f64::from(dispatch_groups) * pacer.policy.estimate_rate();
             let dlabel = chunk.dispatch.label.as_deref().unwrap_or(label).to_string();
 
@@ -1296,6 +1357,11 @@ impl Work {
 
             if chunk.phase_boundary {
                 pacer.drain(r)?;
+                // A complete sample has covered the whole image, even when
+                // no individual chunk took long enough to rule out empty sky.
+                if is_metal && chunk.repeats_pixels && pacer.policy.worst_rate > 0. {
+                    pacer.policy.calibrated = true;
+                }
             }
 
             let is_first = open_groups == 0;
@@ -1356,6 +1422,7 @@ impl Work {
         specialized: bool,
         effective_rate: Option<f64>,
         max_groups: u32,
+        submission_groups: Option<u32>,
         levels: &[std::sync::OnceLock<Vec<Dispatches>>],
         build: &(dyn Fn(u32) -> Vec<Dispatches> + Send + Sync),
         full_exponent: u32,
@@ -1364,7 +1431,7 @@ impl Work {
         if unit_count == 0 {
             return Ok(());
         }
-        let policy = PacerPolicy::new_with_rate(effective_rate, self.cold_ms, PACED_CHUNK_TARGET_MS, MIN_GROUPS, max_groups, false);
+        let policy = self.level_policy(effective_rate, max_groups, submission_groups);
         let mut pacer = LivePacer::new(label, policy);
         let is_metal = r.adapter_info.backend == wgpu::Backend::Metal;
         let force_single = self.separate && is_metal;
@@ -1382,7 +1449,7 @@ impl Work {
         };
 
         for unit in 0..unit_count {
-            let (level_idx, exp) = level_for(pacer.policy.chunk_groups());
+            let (level_idx, exp) = level_for(pacer.policy.chunk_groups().min(max_groups));
             let unit_dispatches = &levels[level_idx].get_or_init(|| build(1 << exp))[unit];
             let sub_count = unit_dispatches.len();
             for (sub, dispatch) in unit_dispatches.iter().enumerate() {
@@ -1397,7 +1464,8 @@ impl Work {
                 };
 
                 if open_groups > 0
-                    && (force_single || open_est_ms + dispatch_est_ms > DISPATCH_TARGET_MS)
+                    && (force_single || open_est_ms + dispatch_est_ms > DISPATCH_TARGET_MS
+                        || pacer.policy.exceeds_submission(open_groups, dispatch_groups))
                 {
                     pacer.submit_batch(r, encoder, segments, open_groups, open_est_ms, &dlabel);
                     open_groups = 0;
@@ -1793,30 +1861,61 @@ mod tests {
     }
 
     #[test]
-    fn ceiling_hint_caps_heavy_gi_beauty_without_shrinking_fast_scenes() {
+    fn slow_grouped_beauty_submission_reduces_the_next_batch() {
+        let work = Work::new(64, Budget::default(), GI_COLD_MS, false, |_| Vec::new())
+            .with_ceiling_hint(Budget::default(), 16., 8192);
+        let mut policy = work.level_policy(Some(1.), 64, Some(192));
+        assert!(!policy.exceeds_submission(128, 64));
+        policy.observe(192, 350.);
+        assert!(!policy.exceeds_submission(64, 64));
+        assert!(policy.exceeds_submission(128, 64));
+        policy.observe(128, 280.);
+        assert!(policy.exceeds_submission(64, 64));
+    }
+
+    #[test]
+    fn pilot_limits_submissions_even_when_tiles_already_fit() {
         let pilot = Budget::default();
-        let beauty = Budget::default();
-        let work = Work::new(120, beauty, GI_COLD_MS, true, |_| Vec::new())
-            .with_ceiling_hint(pilot.clone(), 8.0);
+        let work = Work::new(64, Budget::default(), GI_COLD_MS, false, |_| Vec::new())
+            .with_ceiling_hint(pilot.clone(), 16., 8192);
         let mut segments = crate::command_finish::Segments::default();
-        assert_eq!(work.effective_max_groups(&segments), 120);
+        let feedback = segments.raster_feedback.get_or_insert_with(Feedback::default);
+        feedback.observe(&pilot, DISPATCH_TARGET_MS / (128. * 16.));
+        assert_eq!(work.group_limits(&segments), (64, Some(128)));
+        segments.raster_feedback.as_mut().unwrap().observe(&work.budget, DISPATCH_TARGET_MS / 256.);
+        assert_eq!(work.group_limits(&segments), (64, Some(256)));
+        segments.raster_feedback.as_mut().unwrap().observe(&work.budget, DISPATCH_TARGET_MS / 32.);
+        assert_eq!(work.group_limits(&segments), (32, Some(32)));
+        // A discarded attempt cannot change the next frame.
+        let segments = crate::command_finish::Segments::default();
+        assert!(!work.budget.measured());
+        work.budget.update(TARGET_MS / 8192.);
+        assert_eq!(work.group_limits(&segments), (64, None));
+    }
 
-        // Fast pilots (e.g. M2 Pro Kitchen 190 ms / 8160 groups = 0.023 ms/group) stay at 120.
-        segments.raster_feedback.get_or_insert_with(Feedback::default).observe(&pilot, 0.0232);
-        assert_eq!(work.effective_max_groups(&segments), 120);
+    #[test]
+    fn beauty_peak_covers_all_chunk_sizes_but_excludes_previous_pass() {
+        let mut policy = PacerPolicy::new_with_rate(Some(8.), GI_COLD_MS,
+            PACED_CHUNK_TARGET_MS, MIN_GROUPS, 128, false);
+        policy.beauty_peak = Some(0.);
+        policy.observe(64, 128.);
+        policy.observe(16, 8.);
+        assert_eq!(policy.reported_rate(512., 1024), 2.);
+        assert_eq!(policy.reported_rate(256., 1024), 0.25);
+    }
 
-        // M4 Classroom pilots (305 ms / 8160 groups = 0.037 ms/group) stay at 120.
-        segments.raster_feedback.get_or_insert_with(Feedback::default).observe(&pilot, 0.0374);
-        assert_eq!(work.effective_max_groups(&segments), 120);
-
-        // Slow software-RT pilots (e.g. M2 Pro Classroom 2.2 s / 8160 groups = 0.275 ms/group)
-        // cap beauty dispatches to <=32 groups before easy top rows can ramp to 120.
-        segments.raster_feedback.get_or_insert_with(Feedback::default).observe(&pilot, 0.275);
-        assert_eq!(work.effective_max_groups(&segments), 32);
-
-        // Peak-heavy pilots (0.8 ms/group) cap down to MIN_GROUPS (16).
-        segments.raster_feedback.get_or_insert_with(Feedback::default).observe(&pilot, 0.8);
-        assert_eq!(work.effective_max_groups(&segments), MIN_GROUPS);
+    #[test]
+    fn separate_beauty_uses_completed_pass_after_cold_pilot() {
+        let pilot = Budget::default();
+        let work = Work::new(120, Budget::default(), GI_COLD_MS, true, |_| Vec::new())
+            .with_ceiling_hint(pilot.clone(), 16., 8192);
+        let mut segments = crate::command_finish::Segments::default();
+        pilot.update(PACED_CHUNK_TARGET_MS / (32. * 16.));
+        assert_eq!(work.group_limits(&segments), (32, None));
+        segments.raster_feedback.get_or_insert_with(Feedback::default)
+            .observe(&work.budget, PACED_CHUNK_TARGET_MS / 128.);
+        segments.raster_feedback.take().unwrap().accept();
+        assert_eq!(work.group_limits(&segments), (120, None));
     }
 
     #[test]
@@ -1841,11 +1940,12 @@ mod tests {
         let budget = Budget::default();
         let groups = 256;
         budget.update((TARGET_MS + DISPATCH_TARGET_MS) / (2. * f64::from(groups)));
-        let work = Work::adaptive(groups, groups, budget, reflection_cold_ms(1), false, move |_, offset, limit| {
+        let work = Work::adaptive(groups, groups, budget, reflection_cold_ms(1), false, move |_, offset, limit, _| {
             let n = limit.min(groups - offset);
             (n > 0).then(|| AdaptiveChunk {
+                weight: 1,
                 dispatch: crate::graph::Dispatch::new(&pipeline, bind.clone(), [n, 1, 1]),
-                next_range: 0, next_offset: offset + n, phase_boundary: false,
+                next_range: 0, next_offset: offset + n, phase_boundary: false, repeats_pixels: false,
             })
         });
         let mut segments = crate::command_finish::Segments::default();

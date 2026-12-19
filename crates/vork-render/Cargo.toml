@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 [dependencies]
+vork-gpu-wait = { path = "../vork-gpu-wait" }
 mozjpeg = "0.10.13"
 num-traits = "0.2"
 base64 = "0.22"

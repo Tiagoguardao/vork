@@ -135,26 +135,6 @@ impl ViewState {
         }
         self.recorded.refresh_variants(s,r)
     }
-    /// Refresh path stage readiness between sample batches of a single request.
-    /// Multi-sample requests adopt an atomic VM -> native flip as soon as the
-    /// complete native generation finishes compiling, while keeping single-sample
-    /// frames pinned to the generation they started with.
-    pub(crate) fn refresh_interchangeable_path_variants(&mut self, s: &InstalledScene, r: &Renderer) -> Result<()> {
-        if let Some(path) = &s.path {
-            let vm_mask = path.vm_stage_mask();
-            let prev = self.path_ready_mask;
-            let next = path.ready_stage_mask();
-            self.path_ready_mask = if self.sample_count > 1 {
-                next
-            } else {
-                passes::path::pin_vm_generation(prev, next, vm_mask)
-            };
-            if (prev & vm_mask) == (next & vm_mask) {
-                self.recorded.refresh_variants(s, r)?;
-            }
-        }
-        Ok(())
-    }
     /// Keep the installed recording borrowed independently while frame passes
     /// update ring state (ray acceleration structures, for example).
     pub(crate) fn recording(&self) -> std::sync::Arc<View> {

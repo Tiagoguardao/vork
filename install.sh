@@ -19,7 +19,7 @@ if [ "${1:-}" = --npm-engine ]; then
 fi
 repo=${VORK_REPO:-voyager-so/vork}
 # Default version is generated from Cargo.toml by scripts/sync-version.
-version=${VERSION:-0.9.3}
+version=${VERSION:-0.9.4}
 default_prefix=$HOME/.local
 prefix=${PREFIX:-"$default_prefix"}
 # POSIX shell literals for copy/paste, including embedded quotes and $/backticks.

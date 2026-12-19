@@ -951,7 +951,7 @@ mod tests {
         });
         let mut encoder = r.device.create_command_encoder(&Default::default());
         let mut segments = crate::command_finish::Segments::default();
-        let _marker = crate::arm_hung_fence()?;
+        let _marker = crate::arm_hung_fence(&r)?;
         let error = dense.publish(&r, &mut encoder, &mut segments, &table, None, &Default::default(), &mut Default::default(), None, None)
             .expect_err("the hung readback must fail");
         assert!(error.is::<crate::failure::GpuLost>(), "{error:#}");

@@ -132,7 +132,7 @@ mod tests {
             "-c:v", "libx264", "-threads", "2", "-colorspace", "bt709", "-color_range", "tv",
         ]).arg(&path).status()?.success(), "encode NVDEC fixture");
         let Source::Video(video) = Source::open(&path)? else { unreachable!() };
-        let _marker = crate::arm_hung_fence()?;
+        let _marker = crate::arm_hung_fence(&gpu)?;
         let mut reader = Reader::open(&gpu.device, &gpu.queue, &video)?;
         let error = reader.frame(0).expect_err("the hung transfer must fail");
         assert!(error.is::<crate::failure::GpuLost>(), "{error:#}");

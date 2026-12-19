@@ -102,24 +102,6 @@ pub(crate) const CLOSEST_STAGE: u32 = 2;
 /// The shadow trace stage tests connection visibility.
 pub(crate) const SHADOW_STAGE: u32 = 3;
 /// The shadow shading stage shades the blockers a shadow ray passes through.
-/// Whether a Vulkan path stage compiles and dispatches as a callable-free
-/// compute pipeline (`vkCmdDispatchIndirect`) instead of a ray-tracing
-/// pipeline. Every stage here has no callable bank and no `CallShader` sites
-/// for the given `flight` setting.
-/// Path stages that execute on the pre-built material bytecode VM (`material_vm.slang`)
-/// as callable-free 64-wide compute stages on Vulkan (and function-table-free on Metal).
-pub(crate) fn is_vm_surface_stage(mode: u32) -> bool {
-    matches!(
-        mode,
-        AUTHORED_SURFACE_STAGE
-            | SHADOW_SHADING_STAGE
-            | 13
-            | 14
-            | 22
-            | 27
-    )
-}
-
 pub(crate) const BOUNDARY_CONTACT_STAGE: u32 = 28;
 /// On NVIDIA Blackwell (`sm_120`, e.g. RTX 5090 / RTX PRO 6000 Blackwell,
 /// driver 595.112.07), the Vulkan compute compiler miscompiles mega-surface
@@ -337,6 +319,8 @@ pub(crate) struct SlangScene {
     pub(crate) boundary_constant_only: bool,
     /// At most one solid exists so boundary contact ray queries are unreachable in mode 14.
     pub(crate) boundary_no_contacts: bool,
+    /// Neither solids nor the camera can introduce optical occupancy in this installation.
+    pub(crate) no_camera_optics: bool,
     /// All installed closures have specular_weight == 1, including program outputs.
     pub(crate) unit_ior: bool,
     /// All possible transmitting closures have unit weight; opaque weights do not occupy media.
@@ -388,15 +372,6 @@ pub(crate) struct SlangScene {
     pub(crate) shared_lamp_hits: bool,
     pub(crate) closest_filter_programs: std::collections::BTreeSet<u32>,
     pub(crate) shadow_filter_programs: std::collections::BTreeSet<u32>,
-    /// Evaluate authored surface programs on the pre-built bytecode VM (`material_vm.slang`).
-    pub(crate) vm_material_stage: bool,
-    /// Bitmask of auxiliary VM-eligible path stage modes (`12, 13, 14, 22, 27`)
-    /// that actually reach at least one authored callable in this scene. Stages
-    /// with zero active authored callables stay on the tiny 0-callable path.
-    pub(crate) vm_aux_stages: u64,
-    /// Temporary subset of callable slots still reached by auxiliary RT stages while
-    /// `AUTHORED_SURFACE_STAGE` executes on the VM (`None` = compile all slots).
-    pub(crate) vm_native_slots: Option<Vec<usize>>,
     /// Software raster interpolation must use the retained surface point before depth tests.
     pub(crate) software_raster: bool,
     pub(crate) approximate_field_boundaries: bool,
@@ -404,13 +379,6 @@ pub(crate) struct SlangScene {
 }
 
 impl SlangScene {
-    /// Whether `mode` executes on the pre-built material bytecode VM for this scene.
-    pub(crate) fn vm_uses_stage(&self, mode: u32) -> bool {
-        self.vm_material_stage
-            && is_vm_surface_stage(mode)
-            && (mode == AUTHORED_SURFACE_STAGE || (self.vm_aux_stages & (1u64 << mode)) != 0)
-    }
-
     /// Callable slots (1-based indices into `code[1..]`) reachable from `mode`,
     /// or `None` when the full scene callable bank must be linked.
     pub(crate) fn stage_active_callables(&self, mode: u32) -> Option<&std::collections::BTreeSet<u32>> {
@@ -3895,6 +3863,12 @@ impl SlangScene {
             && self.medium.as_ref().is_some_and(|m| !m.world_only && m.point_entries.len() == 1)
     }
 
+    // Homogeneous media still use the full dispatcher when inlined. Only
+    // varying density can call the single point evaluator by name.
+    pub(crate) fn single_density_evaluator(&self, mode: u32) -> bool {
+        self.single_density_stage(mode) && self.medium.as_ref().is_some_and(|m| !m.homogeneous)
+    }
+
     /// Build the path stages from the same installed proofs and resource ABI as compute.
     pub(crate) fn path_stage_code(&self, r: &crate::Renderer, programs: &programs::Programs, mode:u32, flight:bool, retained: Option<(&[crate::passes::path::StageCode], &[usize])>) -> anyhow::Result<Vec<crate::passes::path::StageCode>> {
         self.path_stage_units(&PathTarget::new(r), programs, mode, flight, retained, false)
@@ -3951,11 +3925,9 @@ impl SlangScene {
         mode: u32,
         flight: bool,
         retained: Option<(&[crate::passes::path::StageCode], &[usize])>,
-        direct: bool,
-        on_callable: Option<&(dyn Fn(usize, &crate::passes::path::StageCode) -> anyhow::Result<()> + Sync)>,
         cancel: &crate::pipelines::VariantCancel,
     ) -> anyhow::Result<Vec<crate::passes::path::StageCode>> {
-        self.build_path_stage_units(target, programs, mode, flight, retained, direct, StageBuild::Code, on_callable, Some(cancel))
+        self.build_path_stage_units(target, programs, mode, flight, retained, true, StageBuild::Code, None, Some(cancel))
             .map(|units| units.into_iter().map(|unit| unit.expect("render path stage")).collect())
     }
 
@@ -4020,8 +3992,7 @@ impl SlangScene {
             self.camera.as_ref().is_some_and(|camera| camera.sensor));
         // Homogeneous stages already have a direct dispatcher. Keep its code
         // identical whether it is required at install or promoted later.
-        let single_density = direct && self.single_density_stage(mode)
-            && self.medium.as_ref().is_some_and(|m| !m.homogeneous);
+        let single_density = direct && self.single_density_evaluator(mode);
         // Only a reflecting lit closure can introduce a film response after surface evaluation.
         let no_film = requested.film && self.surface_response.no_film() && !programs.has_reflecting_lit();
         use crate::passes::path::MediumFirstOutputs;
@@ -4059,11 +4030,6 @@ impl SlangScene {
         let empty_traversal = !direct_coverage && matches!(mode, CLOSEST_STAGE | SHADOW_STAGE)
             && (native_shadow || split_shadow_trace || native_closest
                 || self.stage_active_callables(mode).is_some_and(|s| s.is_empty()));
-        let vm_stage = self.vm_uses_stage(mode)
-            && !direct
-            && !direct_coverage
-            && !boundary_no_programs
-            && variant.is_none();
         // Surface guides need the same Chiang response as the bounce stages.
         let link_hair = |shell: &mut programs::Native| {
             if row.hair {
@@ -4085,12 +4051,6 @@ impl SlangScene {
             let shell = programs::callable::empty_surface_shell()?;
             scene.programs = Some(Arc::new(shell));
             (Vec::new(), 0)
-        } else if vm_stage {
-            scene.mesh_surface_calls = false;
-            let mut shell = programs::callable::vm_surface_shell()?;
-            link_hair(&mut shell);
-            scene.programs = Some(Arc::new(shell));
-            (Vec::new(), 0)
         } else if direct_coverage {
             let filter_programs = if mode == CLOSEST_STAGE { &self.closest_filter_programs } else { &self.shadow_filter_programs };
             let mut shell = programs.camera_subset(filter_programs, 0)?;
@@ -4109,8 +4069,8 @@ impl SlangScene {
             // The check builds that bank with AUTHORED_SURFACE_STAGE (or mode 2 if absent).
             let requested = if direct && mode == AUTHORED_SURFACE_STAGE && !self.direct_surface_slots.is_empty() {
                 Some(self.direct_surface_slots.as_slice())
-            } else if direct { None } else if !direct && self.vm_native_slots.is_some() && material_stage {
-                self.vm_native_slots.as_deref()
+            } else if direct {
+                None
             } else if material_stage && (!check || mode == AUTHORED_SURFACE_STAGE) {
                 retained.map(|(_, slots)| slots)
             } else { Some(&[][..]) };
@@ -4173,6 +4133,15 @@ impl SlangScene {
             (units, first_medium_unit)
         };
         let inline_flight = row.inline_flight && self.propagation.is_some();
+        let coverage_flight = variant == Some(MediumFirstOutputs::Coverage) && self.propagation.is_some();
+        let full_flight_coverage = inline_flight && self.triangle_flight
+            && !self.surface_coverage && !crate::proofs::Group::Coverage.disabled();
+        // Camera, coverage and connection rays traverse the same installed geometry.
+        let flight_connection = row.flight_connection() && self.propagation.is_some();
+        if (inline_flight || row.medium_leg_unit || coverage_flight || flight_connection) && !self.procedural_hits && !self.native_curves {
+            scene.native_curves = false;
+            scene.procedural_hits = false;
+        }
         if inline_flight {
             scene.attribute_coverage = self.attribute_coverage;
             scene.propagation = self.propagation.clone();
@@ -4193,7 +4162,7 @@ impl SlangScene {
         let photon_source = if row.photon { include_str!("passes/path_photons.slang") } else { "" };
         let stage_source_owned;
         let pane_connection = matches!(mode, SURFACE_STAGE | 9 | PHOTON_SURFACE_STAGE) && self.pane_connection;
-        let thin_sheet_connection = matches!(mode, SURFACE_STAGE | 9) && self.thin_sheet_connection;
+        let thin_sheet_connection = row.thin_sheet_connection() && self.thin_sheet_connection;
         let stage_source = if pane_connection || thin_sheet_connection {
             let mut prefix = String::new();
             let mut suffix = String::new();
@@ -4219,16 +4188,13 @@ impl SlangScene {
         let medium_sensor = stage_variant.medium_sensor;
         let flight_sensor = stage_variant.flight_sensor;
         let mut invocation="catcher_without_cg=catcher_pass(); catcher_enabled=has_catcher_film();".to_owned();
-        if vm_stage {
-            invocation.push_str("path_vm_table_base=path_settings.vm_materials.x;");
-        }
         if flight_sensor {
             invocation.push_str("path_camera_callable_base=path_settings.authored_flight.y+1u;");
         } else if medium_sensor {
             invocation.push_str("path_camera_callable_base=material_words[frame.medium.x+17u];");
         }
         let metal = target.metal;
-        let builtin_compute = target.supports_builtin_compute && !metal && (vulkan_compute_stage(mode, flight, target.blackwell_vulkan) || boundary_compute || vm_stage);
+        let builtin_compute = target.supports_builtin_compute && !metal && (vulkan_compute_stage(mode, flight, target.blackwell_vulkan) || boundary_compute);
         let group_width = if builtin_compute { crate::passes::path::BUILTIN_SURFACE_WIDTH } else { crate::passes::path::GROUP_WIDTH };
         // The indirect dimension kernel and stage entry use the same grid. Keep the source
         // portable between release preparation and real Metal devices.
@@ -4301,8 +4267,7 @@ impl SlangScene {
             && !boundary_no_programs
             && !direct_coverage
             && !direct
-            && !vm_stage
-            && requested.metal_callables.active(flight);
+            && requested.metal_callables.active(flight, full_flight_coverage);
         let compile=|scene:&Self, inputs, main:&'static str, entry, source:&str| {
             if let Some(cancel) = cancel { cancel.check()?; }
             let stage_program = path_stage_program(main);
@@ -4311,14 +4276,10 @@ impl SlangScene {
                 // Keep the general shadow blocker's hit and optical routines out of
                 // line on RT pipelines. Surface shading samples the dielectric in
                 // its albedo integral, where a native call per quadrature point
-                // slows warm frames. VM compute stages must clear OpFunction
-                // DontInline: retaining nested DontInline on vm_tex_* helpers
-                // inside the VM loop causes libnvidia-gpucomp to blow up past
-                // 38 GiB / >450 s on Blackwell (issue #6466) and violates the
-                // Blackwell compute DontInline rule (issue #5865).
+                // slows warm frames.
                 // Direct coverage embeds the blocker programs. Retaining nested
                 // DontInline calls here hangs stage 12 on NVIDIA Vulkan 595 (Xid 109).
-                if stage_program && mode == SHADOW_SHADING_STAGE && !no_film && !vm_stage && !direct_coverage {
+                if stage_program && mode == SHADOW_SHADING_STAGE && !no_film && !direct_coverage {
                     transforms.driver_inline=false;
                 }
                 let compiler=vork_slang::Compiler::discover();
@@ -4326,12 +4287,6 @@ impl SlangScene {
                 let mut args=args.to_vec();
                 if stage_program && mode == AUTHORED_SURFACE_STAGE {
                     args.push("-DVORK_AUTHORED_SURFACE_STAGE");
-                }
-                if stage_program && vm_stage {
-                    if mode == AUTHORED_SURFACE_STAGE {
-                        args.push("-DVORK_AUTHORED_SURFACE_VM");
-                    }
-                    args.push("-DVORK_VM_MATERIALS");
                 }
                 if stage_program && boundary_no_programs {
                     args.push("-DVORK_NO_IMPLICIT");
@@ -4425,13 +4380,22 @@ impl SlangScene {
                         args.push(BASE_SURFACE);
                     }
                 }
+                if stage_program && coverage_flight {
+                    args.push("-DVORK_COVERAGE_FLIGHT");
+                    if self.no_camera_optics {
+                        args.push("-DVORK_NO_CAMERA_OPTICS");
+                    }
+                }
+                if stage_program && (coverage_flight || flight_connection) && !self.path_fields {
+                    args.push("-DVORK_NO_IMPLICIT");
+                }
                 if stage_program && inline_flight {
                     args.push("-DVORK_INLINE_FLIGHT");
                     if self.triangle_flight {
                         args.push("-DVORK_TRIANGLE_FLIGHT");
-                        if !self.surface_coverage && !crate::proofs::Group::Coverage.disabled() {
-                            args.push("-DVORK_FULL_FLIGHT_COVERAGE");
-                        }
+                    }
+                    if full_flight_coverage {
+                        args.push("-DVORK_FULL_FLIGHT_COVERAGE");
                     }
                 }
                 if stage_program && flight {
@@ -4570,15 +4534,13 @@ impl SlangScene {
             if target.check_spirv_shape && !metal && let Some(code) = &code {
                 // Mode 28 (prepare_boundary_contact), mode 16 (attenuate_connection, for
                 // shadow_skip_ior_scale), mode 9 (resolve_vertex with pane or thin-sheet
-                // connections), and VM compute stages 12/13/14 (shade_shadow,
-                // camera_boundary, prepare_boundary with contacts) intentionally run inline
+                // connections) intentionally run inline
                 // ray queries on Vulkan compute. Surface/photon/authored-surface/upkeep
                 // stages and callable-free mode 14 (which defers contacts to mode 28) stay
                 // ray-query-free.
                 let ray_query_compute = mode == BOUNDARY_CONTACT_STAGE
                     || mode == 16
-                    || (mode == 9 && (pane_connection || thin_sheet_connection))
-                    || (vm_stage && matches!(mode, SHADOW_SHADING_STAGE | 13 | 14));
+                    || (mode == 9 && (pane_connection || thin_sheet_connection));
                 if builtin_compute && main == "path_raygen" && !ray_query_compute {
                     vork_slang::spirv::check_compute_surface(&code.bytes)
                         .with_context(|| format!("stage {mode} {main} {}", code.digest))?;
@@ -4732,8 +4694,15 @@ void store_payload<T>(T value,RWStructuredBuffer<VorkPayloadRef> p) {{ __intrins
         if mode==4 && self.propagation.is_some() && self.environment.as_ref().is_some_and(|env|env.constant_camera.is_none()) {
             return Ok(vec![build_slot(&0)?,compile_environment()?]);
         }
-        if row.flight == crate::passes::path::stages::Flight::Only && let Some(propagation)=&self.propagation {
+        if (row.flight == crate::passes::path::stages::Flight::Only || coverage_flight)
+            && let Some(propagation)=&self.propagation {
             let mut code=build_slots_parallel(4)?;
+            // Coverage resumes the same propagation callable as closest hit.
+            // Preserve its slot without compiling the unused density programs.
+            if coverage_flight && !check {
+                let densities = self.medium.as_ref().map_or(0, |m| m.point_entries.len());
+                code.resize_with(code.len() + densities, || (!key_only).then(crate::passes::path::StageCode::unused));
+            }
             // Sensor tables use the slot immediately after the propagation unit.
             if !inline_flight || (mode == 52 && self.camera.as_ref().is_some_and(|c| c.sensor)) {
                 let propagation_scene=Self { propagation:Some(propagation.clone()),revision_files:self.revision_files.clone(),

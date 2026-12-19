@@ -99,16 +99,11 @@ struct PathWorkAdmission {
             if(environment_weight) for(uint k=0u;k<3u;++k) pool[medium_word(MediumColumn.EnvironmentWeight+k,slot)]=asuint(1.);
         }
     }
-    void enqueue(RWStructuredBuffer<uint> pool,uint slot,bool solid,uint boundary_grid=0u) {
+    void enqueue(RWStructuredBuffer<uint> pool,uint slot,bool solid) {
         uint first=0u;
         let count=WaveActiveCountBits(true);
         if(WaveIsFirstLane()) {
             InterlockedAdd(pool[header+(solid ? PATH_QUEUE_CAMERA_BOUNDARY : PATH_QUEUE_CLOSEST)],count,first);
-            if(solid && boundary_grid!=0u) {
-                uint groups=((first+count+PATH_BUILTIN_SURFACE_WIDTH-1u)/PATH_BUILTIN_SURFACE_WIDTH)
-                    -((first+PATH_BUILTIN_SURFACE_WIDTH-1u)/PATH_BUILTIN_SURFACE_WIDTH);
-                if(groups>0u) InterlockedAdd(pool[boundary_grid],groups);
-            }
         }
 #ifdef VORK_METAL
         let lane=WavePrefixSum(1u);

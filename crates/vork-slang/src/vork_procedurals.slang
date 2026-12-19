@@ -1,8 +1,4 @@
-// Shared procedural noise and Voronoi kernels for both native `std.procedurals`
-// and the GPU material bytecode VM (`material_vm.slang`).
-//
-// Compiler-reserved `vork_std_*` entry names let `vork-slang`'s VM lower genuine
-// bundled calls directly to host opcodes without heuristic name/literal matching:
+// Shared procedural noise and Voronoi kernels for `std.procedurals`.
 // `reject_reserved` forbids authored programs and user-imported modules from
 // naming `vork_*` identifiers or importing this module directly.
 //
@@ -32,11 +28,13 @@ public float3 vork_tex_random3(int3 p) {
     );
 }
 
+// Keep the gradient branchless when Slang inlines all eight corners.
+// Masking off bit 1 matches both 12 and 14 in the low nibble.
 float vork_tex_grad(uint h, float3 p) {
     h &= 15u;
-    float u = h < 8u ? p.x : p.y;
-    float v = h < 4u ? p.y : ((h == 12u || h == 14u) ? p.x : p.z);
-    return ((h & 1u) != 0u ? -u : u) + ((h & 2u) != 0u ? -v : v);
+    float u = select(h < 8u, p.x, p.y);
+    float v = select(h < 4u, p.y, select((h & 13u) == 12u, p.x, p.z));
+    return select((h & 1u) != 0u, -u, u) + select((h & 2u) != 0u, -v, v);
 }
 
 // Improved Perlin noise, signed, with quintic interpolation.

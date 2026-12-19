@@ -2004,7 +2004,7 @@ impl Renderer {
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         {
             let (first_pictures, remaining) = if self.setup_path_backend().is_some() {
-                passes::path::common_vulkan_jobs(self)?
+                passes::path::common_vulkan_jobs(_record_seed_coverage)?
             } else {
                 Default::default()
             };
@@ -2172,12 +2172,6 @@ impl Renderer {
         self.prepare_path_cache();
         passes::path::warm_engines(self, false, stages)?;
         self.finish_shader_warmup()
-    }
-
-    /// Warm the medium first-output family omitted by common Vulkan setup.
-    pub fn warm_medium_first_outputs(&self) -> Result<()> {
-        let stages = passes::path::MediumFirstOutputs::VARIANTS.map(|variant| variant as u32);
-        self.warm_path_stages(&stages)
     }
 
     fn finish_shader_warmup(&self) -> Result<()> {
@@ -5489,7 +5483,10 @@ fn test_renderer() -> Result<Renderer> {
 }
 
 #[cfg(all(test, vork_private_tests))]
-fn arm_hung_fence() -> Result<tempfile::TempPath> {
+fn arm_hung_fence(renderer: &Renderer) -> Result<tempfile::TempPath> {
+    // Device loss skips joins on potentially wedged driver threads. Finish startup
+    // compilation before injecting loss so those threads cannot race process exit.
+    renderer.settle_pipelines()?;
     let path = std::env::var_os("VORK_TEST_HUNG_FENCE_MARKER")
         .map(PathBuf::from)
         .context("set VORK_TEST_HUNG_FENCE_MARKER with internal/gpu-test/oom-session/hang.py")?;
@@ -5676,8 +5673,6 @@ mod light_connection_tests;
 
 #[cfg(test)]
 mod animinputs_tests;
-#[cfg(test)]
-mod material_vm_tests;
 
 /// Internal transport tooling links the same BSDF modules as production.
 #[doc(hidden)]

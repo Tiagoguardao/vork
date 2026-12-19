@@ -812,6 +812,25 @@
     }
 
     #[test]
+    fn thin_receiver_requires_a_possible_thin_wall() -> anyhow::Result<()> {
+        let scene = scene(serde_json::json!({"glass":{"inputs":{"transmission_weight":1}}}));
+        for (track, thin) in [("specular_roughness", false), ("geometry_thin_walled", true)] {
+            let animated = [track.to_owned()].into_iter().collect();
+            let values = openpbr_values(&scene, Some("glass"), &animated, |_| Ok(0))?;
+            let glass = openpbr_pending(&scene, Some("glass"), &animated, values);
+            let tracks = [("glass".to_owned(), animated)].into_iter().collect();
+            assert_eq!(glass.thin_receiver(&tracks), thin, "{track}");
+            assert!(glass.wall_transmission(false));
+        }
+        let mut custom = PendingMaterial::program(1, false);
+        custom.transmissive = true;
+        assert!(custom.thin_receiver(&Default::default()));
+        custom.record.tag[2] |= vork_slang::registry::FLAG_CONSTANT_BOUNDARY;
+        assert!(!custom.thin_receiver(&Default::default()));
+        Ok(())
+    }
+
+    #[test]
     fn subsurface_accepts_dithered_and_blended_coverage() {
         let mut s=scene(serde_json::json!({
             "coverage":{"inputs":{"geometry_opacity":0.5,"subsurface_weight":0.5}},

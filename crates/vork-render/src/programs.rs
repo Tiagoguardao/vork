@@ -401,10 +401,6 @@ impl Programs {
             aovs: self.aovs.clone(), bound:self.bound.clone(), instances:self.instances.clone(), ..Default::default() }
     }
 
-    pub(crate) fn compiled_programs(&self) -> &[std::sync::Arc<Program>] {
-        &self.compiled
-    }
-
     pub(crate) fn replace_surface(&mut self, old: &std::sync::Arc<Program>, new: std::sync::Arc<Program>) -> Option<Vec<usize>> {
         let index = self.compiled.iter().position(|p| std::sync::Arc::ptr_eq(p, old))?;
         let slots = self.callable_slots()[index];

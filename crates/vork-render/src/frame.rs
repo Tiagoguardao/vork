@@ -2322,7 +2322,7 @@ impl FrameSlot {
                 }
             }
             if i > first && s.path.is_some() && self.view.variants_pending() {
-                self.view.refresh_interchangeable_path_variants(s, r)?;
+                self.view.refresh_variants(s, r)?;
             }
             self.view.sample_index = i;
             self.view.sample_batch_count = batch_count;
@@ -3214,7 +3214,7 @@ impl FrameSlot {
                     }
                     let prev_color = self.view.color_enabled;
                     self.view.color_enabled = true;
-                    let result = crate::graph::encode_view(&mut encoder, &self.view, step, r, &mut self.sample_segments, s.path.as_ref());
+                    let result = crate::graph::encode_view(&mut encoder, &self.view, step, r, &mut self.sample_segments);
                     self.view.color_enabled = prev_color;
                     result?;
                 }
@@ -3260,7 +3260,7 @@ impl FrameSlot {
                     // Its display dispatch is colour-only, unlike the packed control resolve.
                     let color_enabled = self.view.color_enabled;
                     self.view.color_enabled |= self.defer_compositor && self.view.nominal_sample;
-                    let result = crate::graph::encode_view(&mut encoder, &self.view, step, r, &mut self.sample_segments, s.path.as_ref());
+                    let result = crate::graph::encode_view(&mut encoder, &self.view, step, r, &mut self.sample_segments);
                     self.view.color_enabled = color_enabled;
                     result?;
                 }
@@ -3271,7 +3271,7 @@ impl FrameSlot {
                             self.sample_segments.set_on_submit(Some(trigger));
                         }
                     }
-                    crate::graph::encode_view(&mut encoder, &self.view, step, r, &mut self.sample_segments, s.path.as_ref())?;
+                    crate::graph::encode_view(&mut encoder, &self.view, step, r, &mut self.sample_segments)?;
                 }
             }
         }
@@ -4357,7 +4357,7 @@ impl FrameSlot {
         let recording = self.view.recording();
         for step in &recording.steps {
             if matches!(step.pass, Pass::Compositor | Pass::Resolve) {
-                crate::graph::encode_view(&mut encoder, &self.view, step, r, &mut segments, s.path.as_ref())?;
+                crate::graph::encode_view(&mut encoder, &self.view, step, r, &mut segments)?;
             }
         }
         self.view.color_enabled = prev_color_enabled;

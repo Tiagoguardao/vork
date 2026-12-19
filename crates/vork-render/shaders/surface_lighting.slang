@@ -100,7 +100,12 @@ LightConnection surface_light_sample<V:IVariant>(LightValues record,uint identit
 #ifndef VORK_NO_CENTER_LIGHTING
     if((frame.integrator.w&REG_INTEGRATOR_PREVIS_CENTER)!=0u) {return emitter_center_li<V>(record,identity,world,index);}
 #endif
-    let light_only=hair || (mask&REG_RAY_SPECULAR)==0u || emitter_delta(record)
+    // A rear emitter transmits diffuse light through a thin sheet. Sample its
+    // apparent area directly, including for sheets very close to a wide light.
+    let backlit_sheet=V.has_subsurface && closure.geometry_thin_walled && closure.subsurface_weight>0.
+        && emitter_side(record,world,layers.base.geometry_normal)<0
+        && (!V.has_coat || closure.coat_weight<=0. || emitter_side(record,world,closure.geometry_coat_normal)<0);
+    let light_only=backlit_sheet || hair || (mask&REG_RAY_SPECULAR)==0u || emitter_delta(record)
         || (layers.base.specular_weight==0. && dielectric_ior(layers.base)==1. && layers.base.thin_film_weight==0. && layers.base.base_metalness==0. && closure.coat_weight==0.);
     LightConnection source={};source.identity=identity;source.sample_index=index;
     // One emitter sampling site serves the light-only and the mixture
@@ -109,7 +114,8 @@ LightConnection surface_light_sample<V:IVariant>(LightValues record,uint identit
     let emitter_half=light_only || u.x<.5;
     if(emitter_half) {
         if(!light_only) u.x*=2.;
-        source=emitter_sample_li<V>(record,identity,world,u,index);
+        let proposal=emitter_proposal(record,world,backlit_sheet);
+        source=emitter_sample_li<V>(record,identity,world,u,index,proposal);
         if(light_only || (!source.delta && source.pdf<=0.) || all(source.radiance==float3(0.))) return source;
     }
     let coat=V.has_coat && closure.coat_weight>0.;
@@ -327,9 +333,10 @@ Response analytic_radiance_at<V:IVariant, S:IShadows, let rank_direction:bool>(V
         // rotation alone cannot reach every leaf in larger balanced trees.
         let rotation_bits=screen_ray_hash(source_key,0u,REG_SAMPLING_STREAM_ANALYTIC_SOURCE);
         u.x=frac(u.x+(float(rotation_bits>>16u)+.5)*(1./4294967296.));
-        let pick=light_tree_pick(analytic_light_nodes,tree_nodes,covered_world,u);
+        let pick=thin ? light_tree_pick_stratum(analytic_light_nodes,tree_nodes,covered_world,u,pick_index,REG_ANALYTIC_LIGHT_SAMPLES)
+            : light_tree_pick(analytic_light_nodes,tree_nodes,covered_world,u);
         // Rejected links stay zero; never redraw or condition this probability.
-        i=pick.identity;light_weight=1./(float(REG_ANALYTIC_LIGHT_SAMPLES)*pick.probability);
+        i=pick.identity;light_weight=1./((thin ? 1. : float(REG_ANALYTIC_LIGHT_SAMPLES))*pick.probability);
     } else {
         if(clustered) {i=cluster_lights[list_base+REG_CLUSTER_LIST_HEADER+next];}
 #ifdef VORK_LIT_DIRECTION

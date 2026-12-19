@@ -1,7 +1,7 @@
 //! device.rs — excerpt of moda-engine's `GpuContext`: the device and queue the text pipelines draw with (see
 //! PROVENANCE.md).
 
-use std::io::Write as _;
+
 #[derive(Clone)]
 pub struct GpuContext<'a> {
     pub device: wgpu::Device,
@@ -181,28 +181,36 @@ pub fn poll(device: &wgpu::Device, mode: wgpu::PollType) -> Result<wgpu::PollSta
 }
 
 pub fn wait(device: &wgpu::Device, submission: Option<wgpu::SubmissionIndex>) -> anyhow::Result<()> {
-    wait_with_retries(device, submission, 0, None)
+    let owner = device_host(device);
+    let queue = owner.as_ref().and_then(|owner| owner.queue.as_ref())
+        .ok_or_else(|| anyhow::anyhow!("GPU wait requires a registered queue"))?;
+    wait_on_queue(device, queue, submission, None, owner.as_ref().and_then(|owner| owner.host.clone()))
 }
 
-pub fn wait_with_retries(device: &wgpu::Device, submission: Option<wgpu::SubmissionIndex>,
-    timeout_retries: u32, completion_timeout: Option<std::time::Duration>) -> anyhow::Result<()> {
-    if let Some(owner) = device_host(device) {
-        if let (Some(host), Some(queue)) = (&owner.host, &owner.queue) {
-            if let Some(result) = host.wait_for_gpu(queue, submission.clone(), completion_timeout) {
-                return result;
-            }
+pub fn wait_for_transfer(device: &wgpu::Device, queue: &wgpu::Queue,
+    submission: Option<wgpu::SubmissionIndex>, budget: Option<std::time::Duration>) -> anyhow::Result<()> {
+    wait_on_queue(device, queue, submission, budget, pipeline_host(device))
+}
+
+fn wait_on_queue(device: &wgpu::Device, queue: &wgpu::Queue,
+    submission: Option<wgpu::SubmissionIndex>, budget: Option<std::time::Duration>, host: Option<Host>) -> anyhow::Result<()> {
+    if let Some(host) = &host {
+        if let Some(result) = host.wait_for_gpu(queue, submission.clone(), budget) {
+            return result;
         }
     }
-    for attempt in 0..timeout_retries {
-        match poll(device, wgpu::PollType::Wait { submission_index: submission.clone(), timeout: None }) {
-            Ok(_) => return Ok(()),
-            Err(wgpu::PollError::Timeout) => {
-                let _ = writeln!(std::io::stderr(), "moda-engine: warn: readback poll timed out (slow frame); retry {}/{timeout_retries}", attempt + 1);
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    poll(device, wgpu::PollType::Wait { submission_index: submission, timeout: None }).map(|_| ()).map_err(Into::into)
+    vork_gpu_wait::wait(device, submission, budget, None, || {
+        anyhow::ensure!(!host.as_ref().is_some_and(|host| host.gpu_lost()), "GPU lost during canvas wait");
+        Ok(())
+    }, |_| {
+        #[cfg(not(target_arch = "wasm32"))]
+        return scoped_creation(device, || Ok(queue.submit([])));
+        #[cfg(target_arch = "wasm32")]
+        Ok(queue.submit([]))
+    }, |error| {
+        if let Some(host) = &host { host.poll_failed(&error); }
+        error.into()
+    }).map(|_| ())
 }
 
 /// The engine supplies the concrete type so the text crate need not depend on the engine.

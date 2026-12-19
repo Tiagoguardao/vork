@@ -115,14 +115,11 @@ enum Command {
         #[arg(long, hide = true)]
         warmup_worker: bool,
         /// Record catalogue coverage while preparing a release donor.
-        #[arg(long, hide = true, requires = "warmup_worker", conflicts_with_all = ["all", "skip_warmup", "path_stage", "medium_first_outputs"])]
+        #[arg(long, hide = true, requires = "warmup_worker", conflicts_with_all = ["all", "skip_warmup", "path_stage"])]
         record_seed_coverage: bool,
         /// Warm only the selected built-in path stages.
         #[arg(long, hide = true, conflicts_with_all = ["all", "skip_warmup"])]
         path_stage: Vec<u32>,
-        /// Warm the medium first-output family for release donors.
-        #[arg(long, hide = true, requires = "warmup_worker", conflicts_with_all = ["all", "skip_warmup", "path_stage"])]
-        medium_first_outputs: bool,
         /// Hardware GPU index in PCI bus order, or cpu for software rendering; default the high-performance GPU. Also VORK_GPU.
         #[arg(long, value_name = "N|cpu")]
         gpu: Option<vork_render::GpuSelection>,
@@ -904,7 +901,7 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
         output!("{}", serde_json::to_string(&inputs)?);
         return Ok(());
     }
-    if let Command::Setup { all, usd, skip_warmup, verbose, warmup_worker, gpu, path_stage, medium_first_outputs, record_seed_coverage } = &command {
+    if let Command::Setup { all, usd, skip_warmup, verbose, warmup_worker, gpu, path_stage, record_seed_coverage } = &command {
         // Supervise required checks even when warming is skipped.
         if !warmup_worker {
             if *usd && !*all { return setup_usd::install(); }
@@ -982,9 +979,7 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
 
         let warm_start = std::time::Instant::now();
         vork_slang::progress::phase(vork_slang::progress::Phase::Setup("warming shaders and driver pipelines"), 0);
-        if *medium_first_outputs {
-            renderer.warm_medium_first_outputs()?;
-        } else if *record_seed_coverage {
+        if *record_seed_coverage {
             renderer.install_release_seed()?;
         } else if path_stage.is_empty() {
             setup::install_catalogue(renderer, if *all { vork_render::SetupTier::All } else { vork_render::SetupTier::Common })?;
@@ -1387,15 +1382,11 @@ mod help_tests {
     }
 
     #[test]
-    fn medium_first_output_warmup_is_a_worker_only_selector() {
-        let args = ["vork", "setup", "--warmup-worker", "--medium-first-outputs"];
-        assert!(matches!(Args::try_parse_from(args).unwrap().command,
-                         Command::Setup { medium_first_outputs: true, .. }));
-        assert!(Args::try_parse_from(["vork", "setup", "--medium-first-outputs"]).is_err());
+    fn release_seed_warmup_is_a_worker_only_selector() {
+        let args = ["vork", "setup", "--warmup-worker", "--record-seed-coverage"];
         assert!(Args::try_parse_from(["vork", "setup", "--record-seed-coverage"]).is_err());
-        assert!(matches!(Args::try_parse_from(["vork", "setup", "--warmup-worker", "--record-seed-coverage"]).unwrap().command,
+        assert!(matches!(Args::try_parse_from(args).unwrap().command,
             Command::Setup { record_seed_coverage: true, .. }));
-        assert!(Args::try_parse_from(args.into_iter().chain(["--record-seed-coverage"])).is_err());
         for conflicting in [&["--all"][..], &["--skip-warmup"], &["--path-stage", "55"]] {
             assert!(Args::try_parse_from(args.into_iter().chain(conflicting.iter().copied())).is_err());
         }
