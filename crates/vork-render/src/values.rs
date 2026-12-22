@@ -90,6 +90,8 @@ pub(crate) struct ChangeTracker {
     /// Publication generation of render-backed images under the submission lock.
     /// Image-dependent lighting consumes seed publications from this frame.
     pub(crate) image_revision: u64,
+    /// Geometry used by the last submission that prepared the shared captures.
+    pub(crate) capture_geometry: crate::pipelines::GeometrySnapshot,
     history: std::collections::HashMap<ChangeKey, UploadCache>,
     pub(crate) sample: u64,
     pub(crate) bytes: Vec<u8>,
@@ -509,6 +511,22 @@ pub(crate) fn sample_frame(
     Ok(())
 }
 
+/// A Vector endpoint needs the object pose and the selected projection. Render
+/// image cameras are evaluated when their capture is drawn at its own time.
+pub(crate) fn sample_vector_pose(
+    scene: &InstalledScene, request: &vork_time::Request, camera: usize,
+    samples: &mut animation::Samples, nodes: &mut [Option<EvalNode>], worlds: &mut [Mat4],
+) -> Result<()> {
+    let time = request.numeric()?;
+    scene.animation.sample_request_into(time, request, samples)?;
+    apply_pose_with_rig_misses(&scene.nodes, &scene.assets, &scene.animation, &scene.targets,
+        time, samples, nodes, worlds, None, Some(camera))?;
+    if let Some(state) = nodes[camera].as_mut().and_then(|node| node.camera.as_mut()) {
+        sample_camera_inputs(state, &scene.animation, samples, request.numeric()?);
+    }
+    Ok(())
+}
+
 /// Apply the delivery-clock inputs before evaluating a camera's optics.
 pub(crate) fn sample_camera_inputs(
     camera: &mut crate::camera_program::State,
@@ -571,7 +589,7 @@ pub(crate) fn sample_pose_inputs_with_rig_misses(
     let request=request.into();
     let time=request.numeric()?;
     animation.sample_request_into(time, &request, samples)?;
-    apply_pose_with_rig_misses(originals, assets, animation, targets, time, samples, values, worlds, misses)
+    apply_pose_with_rig_misses(originals, assets, animation, targets, time, samples, values, worlds, misses, None)
 }
 
 /// Apply an already sampled plan, including the frame evaluator's instance offsets.
@@ -585,7 +603,7 @@ pub(crate) fn apply_pose_samples(
     values: &mut [Option<EvalNode>],
     worlds: &mut [Mat4],
 ) -> Result<()> {
-    apply_pose_with_rig_misses(originals, assets, animation, targets, time, samples, values, worlds, None)
+    apply_pose_with_rig_misses(originals, assets, animation, targets, time, samples, values, worlds, None, None)
 }
 
 fn apply_pose_with_rig_misses(
@@ -598,6 +616,7 @@ fn apply_pose_with_rig_misses(
     values: &mut [Option<EvalNode>],
     worlds: &mut [Mat4],
     mut misses: Option<&mut animation::ik::Misses>,
+    focus_camera: Option<usize>,
 ) -> Result<()> {
     targets.reset_rig(originals,values);
     animation.apply_nodes(samples, values);
@@ -631,7 +650,7 @@ fn apply_pose_with_rig_misses(
         }
     }
     for &(camera, target) in &targets.focus {
-        if animation.absent(samples, camera) { continue; }
+        if focus_camera.is_some_and(|selected| selected != camera) || animation.absent(samples, camera) { continue; }
         ensure!(!animation.absent(samples, target), "node {:?}: focus_object {:?} is absent (active); focus on a node that exists at sample time {time}",
             originals[camera].node.name, originals[target].node.name);
         if let Some(state) = &mut values[camera].as_mut().expect("focus camera is dynamic").camera {
@@ -689,9 +708,11 @@ impl FrameSlot {
         self.sample_request=request.into();
         let time=self.sample_request.numeric()?;
         let exact=!s.footage.is_empty() || s.compute.is_some() || s.animation.has_camera_tracks() || s.environment.has_media() || s.animation.has_discrete_tracks() || s.animation.has_clocks();
-        self.previous_request=if self.exposure_cut {self.sample_request.clone()}
+        if self.vector_endpoint_flags == 0 {
+            self.previous_request=if self.exposure_cut {self.sample_request.clone()}
             else if exact {self.sample_request.previous(s.render.fps)?}
             else {vork_time::Request::Numeric((time-1./s.render.fps.as_f32()).max(0.))};
+        }
         // Queue writes would all execute before a batched submission. Pack each
         // sample's values and copy them immediately before its rendering instead.
         let changes = &mut self.changes;
@@ -743,8 +764,9 @@ impl FrameSlot {
         let previous_time=self.previous_request.numeric()?;
         let next_time=time;
         // Spatial AA/aperture samples at one time reuse the evaluated pose and render values.
-        let previous_key = [previous_time.to_bits(), u32::from(cut),s.animation.camera_at_request(&self.previous_request,s.camera)? as u32,
-            0,0];
+        let previous_request_camera = if self.vector_endpoint_flags != 0 { s.animation.camera_at_request(&self.previous_request,s.camera)? } else { camera_index };
+        let previous_key = [previous_time.to_bits(), u32::from(cut),previous_request_camera as u32,
+            u32::from(self.vector_endpoint_flags != 0),0];
         animation_key.clear();
         s.animation.append_pose_key(&self.previous_request,previous_time,&mut animation_key)?;
         if !animation_key.is_empty() {
@@ -776,6 +798,9 @@ impl FrameSlot {
                     }
                 }
                 self.previous_worlds.clone_from(&self.worlds);
+            } else if self.vector_endpoint_flags != 0 {
+                sample_vector_pose(s, &self.previous_request, previous_request_camera,
+                    &mut self.previous_animation_values, &mut self.previous_nodes, &mut self.previous_worlds)?;
             } else {
                 sample_frame(
                     s,
@@ -789,7 +814,8 @@ impl FrameSlot {
         let previous_nodes = SampledNodes::new(&s.nodes, &self.previous_nodes);
         let previous_worlds = &mut self.previous_worlds;
         let camera = &nodes[camera_index];
-        let previous_camera = &previous_nodes[camera_index];
+        let previous_index = if self.vector_endpoint_flags != 0 { previous_request_camera } else { camera_index };
+        let previous_camera = &previous_nodes[previous_index];
         let aspect = s.render.preview_film.map_or(self.view.width as f32 / self.view.height as f32, |_| s.render.camera_aspect());
         let (near, far, ortho_height) = camera_clip(camera, aspect);
         let eye = self.worlds[camera_index].transform_point3(Vec3::ZERO);
@@ -830,7 +856,7 @@ impl FrameSlot {
             eye
         };
         let vp = projection * view;
-        let previous_view = node_view(camera_index, &previous_nodes, previous_worlds)?;
+        let previous_view = node_view(previous_index, &previous_nodes, previous_worlds)?;
         let previous_projection = camera_projection(previous_camera, aspect);
         let previous_projection = crate::sampling::projection(
                 previous_projection,
@@ -918,7 +944,7 @@ impl FrameSlot {
                         * constants::OUTPUT_COLOR_PLANE)
                     | (u32::from(self.view.readback_outputs.color16 && !self.view.nominal_sample)
                         * vork_slang::registry::OUTPUT_COLOR_PLANE16)
-                    | (u32::from(controls && self.view.readback_outputs.depth_ids)
+                    | (u32::from(controls && (self.view.readback_outputs.depth_ids || self.view.readback_outputs.path_passes.material_index))
                         * constants::OUTPUT_DEPTH_IDS)
                     | (u32::from(controls && self.view.readback_outputs.normals)
                         * constants::OUTPUT_NORMALS)
@@ -936,6 +962,7 @@ impl FrameSlot {
                         * constants::OUTPUT_FLOAT_NORMALS)
                     | (u32::from(controls && self.view.readback_outputs.float.motion)
                         * constants::OUTPUT_FLOAT_MOTION)
+                    | self.vector_endpoint_flags
                     | (u32::from(self.view.uses_studio_visibility_controls())
                         * vork_slang::registry::OUTPUT_STUDIO_VISIBILITY_CONTROLS)
                     | (u32::from(render.compositor.is_empty() && !s.nested_world)
@@ -1023,7 +1050,13 @@ impl FrameSlot {
             clay_fill: render.settings.studio_clay.map_or([0.; 4], |r| [r.fill_direction[0], r.fill_direction[1], r.fill_direction[2], r.fill_weight]),
             clay_surface: render.settings.studio_clay.map_or([render.settings.clay_albedo, 0., 0., 0.], |r| [render.settings.clay_albedo, r.ambient, r.contact_radius, r.contact_strength]),
             photon_aperture: [0.; 4],
-            preview_film: s.render.preview_film.map_or([0.; 4], |[w,h]| [w as f32,h as f32,0.,0.]),
+            preview_film: {
+                let [w, h] = s.render.preview_film.unwrap_or_default();
+                // The last two words carry the raster material table and output plane.
+                let plane = self.view.post.planes.material_index_base
+                    .filter(|_| !s.plan.effects.path && self.view.readback_outputs.path_passes.material_index);
+                [w as f32, h as f32, f32::from_bits(plane.map_or(0, |_| s.surface_tables_base)), plane.unwrap_or(0) as f32]
+            },
             field_geometry: {let mut fields=s.rays.as_ref().map_or([0;4],|r|r.implicit);fields[2]=u32::from(!s.implicit_fields.is_empty());fields[3]=s.full_coverage_masks;fields},
             eye: eye.extend(1.).to_array(),
             background,

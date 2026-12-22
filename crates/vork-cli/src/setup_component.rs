@@ -267,8 +267,23 @@ pub(crate) fn lock_install(error_path: &Path) -> Result<fs::File> {
         .truncate(false)
         .open(error_path.with_extension("setup-lock"))
         .context("open component setup lock")?;
-    lock.lock().context("lock component installation")?;
+    wait_for_lock(&lock, error_path, vork_limits::SETUP_STAGE_TIMEOUT)?;
     Ok(lock)
+}
+
+pub(crate) fn wait_for_lock(lock: &fs::File, path: &Path, budget: Duration) -> Result<()> {
+    let start = std::time::Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::Error(error)) => return Err(error).context("lock component installation"),
+            Err(fs::TryLockError::WouldBlock) => {
+                let left = budget.saturating_sub(start.elapsed());
+                ensure!(!left.is_zero(), "timed out waiting for installation lock for {}", path.display());
+                std::thread::sleep(left.min(vork_limits::SETUP_SUPERVISOR_POLL));
+            }
+        }
+    }
 }
 
 fn valid_manifest_relpath(rel: &str) -> bool {

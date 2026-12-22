@@ -196,6 +196,7 @@ pub(crate) const GPU_SPANS: &[&str] = &[
     "after stage 20",
     "after stage 21",
     "queue tail",
+    "position visibility",
 ];
 /// Packed vertex UV slot sentinel: this channel uses the shared zero value.
 pub(crate) const VERTEX_DEFAULT_UV: u8 = u8::MAX;
@@ -228,7 +229,7 @@ pub(crate) const OUTPUT_RING_DEPTH: usize = 3;
 
 /// Optional raw EXR planes use the same output buffer after the four packed planes.
 pub(crate) const PACKED_OUTPUT_PLANES: u32 = 4;
-pub(crate) const FLOAT_OUTPUT_PLANES: u32 = 14;
+pub(crate) const FLOAT_OUTPUT_PLANES: u32 = FLOAT_MOTION_PLANE as u32 + 2;
 
 /// One f32 RGBA sum per pixel, independent of output plane count.
 pub(crate) const ACCUMULATION_PIXEL_BYTES: u64 = 16;

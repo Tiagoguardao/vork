@@ -31,13 +31,14 @@ struct Selectors<'a> {
     fbx: bool,
     count: usize,
     identities: Option<super::identity::Identities>,
+    variant_sources: BTreeMap<usize, usize>,
 }
 
 impl Selectors<'_> {
     fn specific<'a>(
         &mut self,
         materials: &'a Table<String>,
-    ) -> Result<BTreeMap<usize, &'a String>> {
+    ) -> Result<BTreeMap<usize, (&'a str, &'a String)>> {
         let mut result = BTreeMap::new();
         for (key, name) in materials.iter().filter(|(key, _)| key.as_str() != "*") {
             let slot = if let Some(doc) = self.doc {
@@ -54,21 +55,22 @@ impl Selectors<'_> {
                 index
             };
             ensure!(
-                result.insert(slot, name).is_none(),
+                result.insert(slot, (key.as_str(), name)).is_none(),
                 "multiple remaps target imported material #{slot}"
             );
         }
         Ok(result)
     }
 
-    fn root_slots(
+    fn root_slots<T: Clone>(
         &mut self,
         materials: &Table<String>,
-    ) -> Result<(Vec<Option<String>>, Option<String>)> {
-        let default = materials.get("*").cloned();
+        binding: impl Fn(&str, &String) -> T,
+    ) -> Result<(Vec<Option<T>>, Option<T>)> {
+        let default = materials.get("*").map(|name| binding("*", name));
         let mut slots = vec![default.clone(); self.count];
-        for (slot, name) in self.specific(materials)? {
-            slots[slot] = Some(name.clone());
+        for (slot, (key, name)) in self.specific(materials)? {
+            slots[slot] = Some(binding(key, name));
         }
         if let Some(doc) = self.doc
             && (self.fbx || super::identity::usd_document(doc))
@@ -80,6 +82,7 @@ impl Selectors<'_> {
                         format!("imported material #{index} has invalid source slot #{source}")
                     })?;
                     slots[index] = binding.clone();
+                    self.variant_sources.insert(index, source);
                 }
             }
         }
@@ -98,19 +101,24 @@ pub(crate) fn asset_material_slots(
         count,
         fbx,
         identities: None,
+        variant_sources: BTreeMap::new(),
     }
-    .root_slots(materials)
+    .root_slots(materials, |_, name| name.clone())
 }
 
 pub(crate) struct MaterialSlots {
     pub(crate) slots: Vec<Option<String>>,
     pub(crate) default: Option<String>,
     pub(crate) node_slots: NodeMaterialSlots,
+    inline_addresses: BTreeMap<Option<usize>, String>,
+    variant_sources: BTreeMap<usize, usize>,
 }
 
 impl MaterialSlots {
     pub(crate) fn new(kind: &NodeKind, doc: Option<&gltf::Document>) -> Result<Self> {
         let mut node_slots = NodeMaterialSlots::default();
+        let mut inline_addresses = BTreeMap::new();
+        let mut variant_sources = BTreeMap::new();
         let (slots, default) = match kind {
             NodeKind::Mesh { materials, .. } => {
                 let mut slots: Vec<_> = materials.iter().cloned().map(Some).collect();
@@ -134,22 +142,24 @@ impl MaterialSlots {
                     count,
                     fbx,
                     identities: None,
+                    variant_sources: BTreeMap::new(),
                 };
-                let (mut slots, default) = selectors.root_slots(materials)?;
+                let address = |owner: &str, key: &str, name: &str| name.starts_with('~').then(||
+                    format!("{owner}#material[{}]", crate::cryptomatte::escape_pointer_segment(key)));
+                let (root, fallback) = selectors.root_slots(materials, |key, name|
+                    (name.clone(), address("", key, name)))?;
+                variant_sources = std::mem::take(&mut selectors.variant_sources);
+                let mut take_name = |slot, binding: Option<(String, Option<String>)>| binding.map(|(name, address)| {
+                    if let Some(address) = address { inline_addresses.insert(slot, address); }
+                    name
+                });
+                let mut slots: Vec<_> = root.into_iter().enumerate()
+                    .map(|(i, binding)| take_name(Some(i), binding)).collect();
+                let default = take_name(None, fallback);
                 if let Some(doc) = doc.filter(|_| nodes.values().any(|n| !n.materials.is_empty())) {
                     let identities = super::identity::nodes(doc, fbx)?;
                     // Append local finishes after the document slots so the original indices stay valid.
                     let mut extra_slots = BTreeMap::new();
-                    let source_slots: Vec<_> = doc
-                        .materials()
-                        .map(|m| {
-                            if fbx || super::identity::usd_document(doc) {
-                                super::identity::source_slot(&m).or(m.index())
-                            } else {
-                                m.index()
-                            }
-                        })
-                        .collect();
                     for (key, overrides) in nodes.iter().filter(|(_, n)| !n.materials.is_empty()) {
                         let index = identities.resolve(key)?;
                         let mesh = doc
@@ -159,18 +169,21 @@ impl MaterialSlots {
                             .with_context(|| {
                                 format!("asset node {key:?}: material bindings need a mesh")
                             })?;
-                        let wildcard = overrides.materials.get("*");
+                        let wildcard = overrides.materials.get("*").map(|name| ("*", name));
+                        let owner = format!("/{}", crate::cryptomatte::escape_pointer_segment(key));
                         let local = selectors
                             .specific(&overrides.materials)
                             .with_context(|| format!("asset node {key:?} materials"))?;
                         for primitive in mesh.primitives() {
                             let source = primitive.material().index();
                             let name = source
-                                .and_then(|i| source_slots[i])
+                                .map(|i| variant_sources.get(&i).copied().unwrap_or(i))
                                 .and_then(|i| local.get(&i).copied())
                                 .or(wildcard);
-                            if let Some(name) = name {
-                                let slot = *extra_slots.entry(name.clone()).or_insert_with(|| {
+                            if let Some((selector, name)) = name {
+                                let suffix = address(&owner, selector, name);
+                                let slot = *extra_slots.entry((name.clone(), suffix.clone())).or_insert_with(|| {
+                                    if let Some(suffix) = suffix { inline_addresses.insert(Some(slots.len()), suffix); }
                                     slots.push(Some(name.clone()));
                                     slots.len() - 1
                                 });
@@ -187,6 +200,8 @@ impl MaterialSlots {
             slots,
             default,
             node_slots,
+            inline_addresses,
+            variant_sources,
         })
     }
 
@@ -195,6 +210,15 @@ impl MaterialSlots {
             Some(index) if index < self.slots.len() => self.slots[index].as_deref(),
             _ => self.default.as_deref(),
         }
+    }
+
+    pub(crate) fn source_slot(&self, translated: usize) -> usize {
+        self.variant_sources.get(&translated).copied().unwrap_or(translated)
+    }
+
+    pub(crate) fn inline_address(&self, node: usize, source: Option<usize>) -> Option<&str> {
+        let slot = self.node_slots.slot(node, source).filter(|i| *i < self.slots.len());
+        self.inline_addresses.get(&slot).map(String::as_str)
     }
 
     pub(crate) fn on_node(&self, node: usize, source: Option<usize>) -> Option<&str> {

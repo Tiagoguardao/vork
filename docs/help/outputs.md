@@ -28,10 +28,34 @@ PNG channels: depth and object_index grayscale16 (depth metres per unit in meta.
 frames[].depth_unit_m); view_normal RGB8 = (v+1)/2; motion RGB16, RG = 0.5+0.5*offset in image
 extents, clamped to ±1; shadow_catcher RGB16 linear, clamped 0..1; aov linear 16-bit, clamped 0..1.
 EXR channels: R,G,B,A; noisy_image.R/G/B/A (raw combined before denoising or compositor); Z (metres, background 1e10); view_normal.X/Y/Z; object_index.X;
-shadow_catcher.R/G/B (unclamped multiplicative light ratio); motion.X/Y (pixels, +Y down, current minus previous); aov <name>.X or <name>.R/G/B; lightgroup_<name>.R/G/B (std/path only, raw source group); crypto_object / crypto_material / crypto_asset as CryptoObject00..NN.R/G/B/A, CryptoMaterial00..NN.R/G/B/A, CryptoAsset00..NN.R/G/B/A (std/path only, Cryptomatte 1.2.0 float32); path lighting layers diffuse/diffuse_direct/diffuse_indirect/glossy/glossy_direct/glossy_indirect/transmission/transmission_direct/transmission_indirect/volume/volume_direct/volume_indirect/emission/environment (.R/G/B, std/path only, colored scene-linear radiance: diffuse+glossy+transmission+volume+emission+environment=noisy_image.rgb on opaque film, or without environment on transparent film); variance.R/G/B (std/path only, online Welford variance of the sample mean M2/(N*(N-1))); denoising_albedo.R/G/B, denoising_normal.X/Y/Z, roughness.X, specular_hit_distance.X, bounce_albedo.R/G/B, bounce_normal.X/Y/Z, bounce_count.X, mask_caustic.X, mask_volume.X, mask_hair.X (std/path only, float32).
+shadow_catcher.R/G/B (unclamped multiplicative light ratio); motion.X/Y (pixels, +Y down, current minus previous); aov <name>.X or <name>.R/G/B; lightgroup_<name>.R/G/B (std/path only, raw source group); crypto_object / crypto_material / crypto_asset as CryptoObject00..NN.R/G/B/A, CryptoMaterial00..NN.R/G/B/A, CryptoAsset00..NN.R/G/B/A (std/path only, Cryptomatte 1.2.0 float32); path lighting layers diffuse/diffuse_direct/diffuse_indirect/glossy/glossy_direct/glossy_indirect/transmission/transmission_direct/transmission_indirect/volume/volume_direct/volume_indirect/emission/environment (.R/G/B, std/path only, scene-linear summed layers, diffuse+glossy+transmission+volume+emission+environment=noisy_image.rgb on opaque film, or without environment on transparent film); variance.R/G/B (std/path only, online Welford variance of the sample mean M2/(N*(N-1))); denoising_albedo.R/G/B, denoising_normal.X/Y/Z, roughness.X, specular_hit_distance.X, bounce_albedo.R/G/B, bounce_normal.X/Y/Z, bounce_count.X, mask_caustic.X, mask_volume.X, mask_hair.X (std/path only, float32).
+Surface splits include a matching diffuse_color, glossy_color or transmission_color layer.
+For a raw rebuild in Nuke or Blender, work in scene-linear RGB before grading.
+For diffuse, glossy and transmission, multiply each (direct + indirect) by its color once.
+Add the three products, volume_direct, volume_indirect and emission. Add environment
+only on opaque film. Copy alpha once from noisy_image. Lighting splits include noisy_image
+automatically. Summed layers already include color and light groups partition the same light.
+Adding either to the rebuild counts energy twice.
+With denoising on, compare the rebuild to noisy_image. Only root color is denoised.
+For external denoising request noisy_image,denoising_normal,denoising_albedo on std/path.
+For a transparent CG plate use cg.rgb + plate.rgb * shadow_catcher.rgb * (1 - cg.a).
+Holdouts cut alpha on transparent film. Render catcher or holdout shots separately
+from lighting splits and light groups.
+For std/final and std/previs use color, noisy_image, depth, view_normal, object_index,
+material_index, motion and declared shader AOVs. All three profiles write material_index.X
+to lossless EXR. It identifies the visible material slot at the object_index sample.
+See material_ids in meta.json for the material addresses. Use std/path for lighting splits, light groups,
+Cryptomatte, denoising guides and the following surface controls.
+For std/path EXR request normal (Normal.X/Y/Z in world space), position (Position.X/Y/Z),
+uv (UV.U/V/A), vector (Vector.X/Y/Z/W), ao (AO.R/G/B) or sample_count (.X).
+sample_count.X gives the fraction of the sample budget traced at each pixel.
+Request mist (Mist.Z) for a filtered distance mask. render.mist defaults to
+{"start":5,"depth":25,"falloff":"quadratic"} in metres. Other falloffs are linear and inverse_quadratic.
+Vector uses pixels with Y up. XY is previous minus current and ZW is current minus next.
+Shutter blur produces zero Vector. Keep motion for two-component displacement with Y down.
 Light groups: assign `lightgroup` on lights (including environment) or emitting materials, and request `lightgroup:NAME` plus `lightgroup:ungrouped` to lossless EXR on `std/path` (auto-includes `noisy_image`; only `color` is denoised). Stored groups are an exact partition of the rendered noisy image (`sum(groups) = noisy_image.rgb`, up to float rounding). Scaling or tinting stored groups matches a new render with changed group intensity or colour only for unclamped transport: bundled `std/path` clamps indirect contributions (`secondary.indirect_clamp: 10`) before storage, so post-render scaling diverges from re-rendering when indirect samples hit the clamp (for example, halving a stored group that reached the limit gives half the limit, whereas halving a neutral source at twice the limit before rendering still reaches the limit; derive a profile with `secondary.indirect_clamp: 0` for unclamped relighting, see `vork help profiles --all`). Moving a light, changing its size, shape or `spread`, or changing geometry or materials always needs a new render. `meta.json` lists each group's members and render-time emission under `light_groups` (when emission varies across a sequence, top-level varying members report `"emission": "animated"` and each frame carries its evaluated values in `frames[].light_groups`).
 Cryptomatte: request `crypto_object`, `crypto_material` and/or `crypto_asset` to lossless EXR on `std/path` (`render.cryptomatte_levels` even integer 2..16, default 6 = 3 RGBA layers per type). Embeds Cryptomatte 1.2.0 `cryptomatte/<key>/{name,hash,conversion,manifest}` EXR attributes (`MurmurHash3_32`, `uint32_to_float32`) and preserves exact float32 ID bit patterns. Object names are canonical JSON-Pointer-escaped node paths; material names are canonical named material addresses (or node path + slot for inline materials); asset names are the highest parent node beneath the world root. Holdouts contribute background ID 0; opaque glass identifies the glass; transparent cutouts expose behind; v1 measures geometric surface visibility independently of medium scattering (fog does not become a surface ID or attenuate surface mattes). Rank truncation is reported in `meta.json` `frames[].cryptomatte` and warned; raise `render.cryptomatte_levels` if needed.
-Depth, view_normal and object_index sample the pixel centre with calibrated cameras
+Depth, view_normal, object_index and material_index sample the pixel centre with calibrated cameras
 and one filtered camera ray otherwise, at nominal frame time. Depth is measured
 in metres along the view axis for calibrated cameras and along the generated ray otherwise.
 --exr-codec none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab (default zip; pxr24/dwa are lossy).

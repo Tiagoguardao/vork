@@ -616,6 +616,18 @@ void photon_write3(uint at,float3 value) {
 float3 photon_read3(uint at) {
     return asfloat(uint3(path_blockers[at],path_blockers[at+1u],path_blockers[at+2u]));
 }
+// Until the first scatter this slot cannot have a deposit. Reuse its
+// position and flux words for the sampled emitter endpoint and smoothing,
+// leaving the NEXT validity tag untouched across cutouts and null sheets.
+uint photon_record_at(uint id) {
+    return photon_base()+2u*photon_buckets+REG_PHOTON_RECORD_WORDS*id;
+}
+float photon_launch_window(uint id,float3 world) {
+    let at=photon_record_at(id);
+    let smooth=asfloat(path_blockers[at+REG_PHOTON_FLUX]);
+    if(smooth==0.) return 1.;
+    return emitter_distance_window(smooth,length(world-photon_read3(at+REG_PHOTON_POSITION)));
+}
 VORK_SURFACE_OUTLINE
 void photon_deposit(uint id,uint object,float3 position,float3 flux,float3 incoming,uint transmissions,uint reflections,
     uint deposit_tags,float wavelength,float spectral_flux) {
@@ -627,7 +639,7 @@ void photon_deposit(uint id,uint object,float3 position,float3 flux,float3 incom
     let bitmap=photon_bitmap();
     uint unused_rank;
     InterlockedAdd(path_blockers[base+photon_buckets+bucket],1u,unused_rank);
-    uint at=base+2u*photon_buckets+REG_PHOTON_RECORD_WORDS*id;
+    uint at=photon_record_at(id);
     photon_write3(at+REG_PHOTON_POSITION,position);
     photon_write3(at+REG_PHOTON_FLUX,flux);
     photon_write3(at+REG_PHOTON_INCOMING,incoming);
@@ -641,6 +653,10 @@ void photon_deposit(uint id,uint object,float3 position,float3 flux,float3 incom
     // count and links surviving photons so thinning is arrival-order independent.
     path_blockers[at+REG_PHOTON_NEXT]=bucket+1u;
 }
+// Zero (empty head) and the original deposit tags 1..photon_buckets
+// are both end markers. A published link outranks either, so no thread
+// has to clear a record before another thread can append to it.
+static const uint photon_link_base=photon_buckets+1u;
 void photon_finalize(uint id,uint dispatch_width) {
     let base=photon_base();
     let bitmap=photon_bitmap();
@@ -658,7 +674,7 @@ void photon_finalize(uint id,uint dispatch_width) {
     uint last_c=0u, last_c_cnt=0u;
     for(uint step=0u;step<trips;++step) {
         let slot=id+step*dispatch_width;
-        let at=base+2u*photon_buckets+REG_PHOTON_RECORD_WORDS*slot;
+        let at=photon_record_at(slot);
         let tagged=path_blockers[at+REG_PHOTON_NEXT];
         if(tagged==0u) continue;
         let bucket=tagged-1u;
@@ -671,10 +687,23 @@ void photon_finalize(uint id,uint dispatch_width) {
             path_blockers[at+REG_PHOTON_SPECTRAL_FLUX]=
                 asuint(asfloat(path_blockers[at+REG_PHOTON_SPECTRAL_FLUX])*scale);
         }
+        // Merge descending chains by slot so FP32 gathers have a stable order.
+        // Each atomic keeps the larger head and carries the smaller chain to
+        // its successor. A concurrent displacement moves the entire suffix
+        // with its owner. Each step descends strictly in slot number.
+        uint pending=photon_link_base+slot;
         uint previous;
-        InterlockedExchange(path_blockers[base+bucket],slot+1u,previous);
-        path_blockers[at+REG_PHOTON_NEXT]=previous;
-        if(previous==0u) {
+        InterlockedMax(path_blockers[base+bucket],pending,previous);
+        uint first=previous;
+        // A winner can occur at most once among the count slots.
+        for(uint steps=0u;steps<count;++steps) {
+            if(previous<photon_link_base) break;
+            let winner=max(previous,pending)-photon_link_base;
+            pending=min(previous,pending);
+            let next=base+2u*photon_buckets+REG_PHOTON_RECORD_WORDS*winner+REG_PHOTON_NEXT;
+            InterlockedMax(path_blockers[next],pending,previous);
+        }
+        if(first==0u) {
             uint prev_bmap;
             InterlockedOr(path_blockers[bitmap+(bucket>>5u)],1u<<(bucket&31u),prev_bmap);
         }
@@ -894,8 +923,8 @@ bool photon_grid_has_candidate(uint object, float3 position, float radius, float
             if((path_blockers[base-photon_bitmap_words+(bucket>>5u)]&(1u<<(bucket&31u)))==0u) continue;
             uint link=path_blockers[base+bucket];
             for(uint steps=0u;steps<count;steps++) {
-                if(link==0u || link>count) break;
-                let at=base+2u*photon_buckets+REG_PHOTON_RECORD_WORDS*(link-1u);
+                if(link-photon_link_base>=count) break;
+                let at=base+2u*photon_buckets+REG_PHOTON_RECORD_WORDS*(link-photon_link_base);
                 link=path_blockers[at+REG_PHOTON_NEXT];
                 if(path_blockers[at+REG_PHOTON_OBJECT]!=object) continue;
                 let delta=photon_read3(at+REG_PHOTON_POSITION)-position;
@@ -991,8 +1020,8 @@ bool photon_gather(uint slot,uint object,float3 position,float3 normal,float3 sm
             uint link=path_blockers[base+bucket];
             let count=photon_count();
             for(uint steps=0u;steps<count;steps++) {
-                if(link==0u || link>count) break;
-                let at=base+2u*photon_buckets+REG_PHOTON_RECORD_WORDS*(link-1u);
+                if(link-photon_link_base>=count) break;
+                let at=base+2u*photon_buckets+REG_PHOTON_RECORD_WORDS*(link-photon_link_base);
                 link=path_blockers[at+REG_PHOTON_NEXT];
                 if(path_blockers[at+REG_PHOTON_OBJECT]!=object) continue;
                 let relative_point=photon_read3(at+REG_PHOTON_POSITION)-frame.eye.xyz;
@@ -1246,7 +1275,7 @@ void shade_photon_gather<P:IProgram>(uint3 dispatch_id) {
                     add_layer_radiance(slot, LAYER_BUCKET_GLOSSY_INDIRECT, glossy_value);
                 }
             } else {
-                add_layer_radiance(slot, layer_bucket_for(layer_cls, true), value);
+                add_classified(slot, layer_cls, true, value);
             }
         }
     }
@@ -1327,7 +1356,11 @@ struct PathPhotonSourceWeights : IPhotonSourceWeights {
         }
         if(!photon_lamp(i)) return 0.;
         let source=light_values<Unspecialized>(i);
+#ifdef VORK_FACE_IMAGES
+        let power=lamp_profile_guide(lights[i],max(source.radiance.x,max(source.radiance.y,source.radiance.z)));
+#else
         let power=max(source.radiance.x,max(source.radiance.y,source.radiance.z));
+#endif
         if(source.position.w==0.) return power*REG_PI*aperture.w*aperture.w;
         if(source.position.w==1. || source.position.w==2.) {
             float3 axis; bool aimed;
@@ -1350,7 +1383,8 @@ void photon_build_sources() {
     let count=uint(frame_light_count(frame))+1u;
     photon_build_prefix<PathPhotonSourceWeights>(path_blockers,photon_meta()-count,count);
 }
-bool photon_source(uint id,out float3 origin,out float3 direction,out float3 power,out uint source_flags) {
+bool photon_source(uint id,out float3 origin,out float3 direction,out float3 power,out uint source_flags,out float smoothing) {
+    smoothing=0.;
     origin=0.;direction=float3(0.,1.,0.);power=0.;source_flags=0u;
     let bundled=photon_spectral_bundled(id);
     let active_ids=photon_count();
@@ -1379,14 +1413,26 @@ bool photon_source(uint id,out float3 origin,out float3 direction,out float3 pow
     let disk=polar_disk(uv);
     if(choice<lamps) {
         let lamp=light_values<Unspecialized>(choice);
+        smoothing=lamp.falloff.x;
         let finite_flag=emitter_delta(lamp) ? 0u : photon_finite_source_bit;
         if(lamp.position.w==3.) {
             source_flags=finite_flag;
             float2 area_uv=lamp.emitter_u.w>0. ? 0.5*polar_disk(emission.zw) : emission.zw-0.5;
+#ifdef VORK_FACE_IMAGES
+            let face_offset=area_uv.x*lamp.emitter_u.xyz+area_uv.y*lamp.emitter_v.xyz;
+            origin=lamp.position.xyz+face_offset;
+#else
             origin=lamp.position.xyz+area_uv.x*lamp.emitter_u.xyz+area_uv.y*lamp.emitter_v.xyz;
+#endif
             float pdf_ratio;
+#ifdef VORK_FACE_IMAGES
+            direction=area_photon_direction(lamp,face_offset,float4(aperture.xyz-lamp.position.xyz,aperture.w),uv,disk,pdf_ratio);
+            power=panel_radiance(lamp.radiance.rgb,emitter_face<Unspecialized>(lamp,face_offset,material_words),
+                emitter_profile<Unspecialized>(lamp,direction,material_words),inverse_probability*pdf_ratio);
+#else
             direction=area_photon_direction(lamp,origin,aperture,uv,disk,pdf_ratio);
             power=inverse_probability*pdf_ratio*lamp.radiance.rgb*emitter_profile<Unspecialized>(lamp,direction,material_words);
+#endif
             return any(power>0.);
         }
         if(lamp.position.w==1. || lamp.position.w==2.) {

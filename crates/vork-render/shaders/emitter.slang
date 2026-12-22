@@ -102,8 +102,16 @@ LightConnection spread_center_li<V:IVariant>(LightValues l,float3 world,LightCon
     sample.endpoint=world+sample.direction*distance;
     sample.pdf=distance*distance*distance/(region.area*f.z);
     let incident=l.projection.w*weight*(distance/f.z)/(REG_PI*spread_emitter_area(f));
+#ifdef VORK_FACE_IMAGES
+    let profile=emitter_profile<V>(l,-sample.direction,words);
+    let window=emitter_window(l,world,sample.direction,sample.distance);
+    if(!V.has_emitter_profiles || asuint(l.radiance.w)==0u)
+        sample.radiance=l.radiance.rgb*profile*(incident*sample.pdf)*window;
+    else sample.radiance=panel_radiance(l.radiance.rgb,emitter_ray_face<V>(l,world,sample.direction,words),profile,incident*sample.pdf,window);
+#else
     sample.radiance=l.radiance.rgb*emitter_profile<V>(l,-sample.direction,words)
-        *(incident*sample.pdf)*emitter_window(l,world,sample.direction);
+        *(incident*sample.pdf)*emitter_window(l,world,sample.direction,sample.distance);
+#endif
     return sample;
 }
 
@@ -114,14 +122,26 @@ LightConnection spread_parallel_li<V:IVariant>(LightValues l,float3 world,LightC
     sample.direction=-f.forward;
     sample.distance=f.z;
     sample.endpoint=world+sample.direction*f.z;
+#ifdef VORK_FACE_IMAGES
+    let profile=emitter_profile<V>(l,f.forward,words);
+    let window=emitter_window(l,world,sample.direction,sample.distance);
+    if(!V.has_emitter_profiles || asuint(l.radiance.w)==0u)
+        sample.radiance=l.radiance.rgb*profile/spread_emitter_area(f)*window;
+    else sample.radiance=panel_radiance(l.radiance.rgb,emitter_ray_face<V>(l,world,sample.direction,words),profile,1./spread_emitter_area(f),window);
+#else
     sample.radiance=l.radiance.rgb*emitter_profile<V>(l,f.forward,words)/spread_emitter_area(f)
-        *emitter_window(l,world,sample.direction);
+        *emitter_window(l,world,sample.direction,sample.distance);
+#endif
     return sample;
 }
 #endif
 
 [noinline]
+#ifdef VORK_FACE_IMAGES
+LightConnection emitter_sample_non_area<V:IVariant>(LightValues l,float3 world,float2 u,LightConnection sample,StructuredBuffer<uint> words) {
+#else
 LightConnection emitter_sample_non_area<V:IVariant>(LightValues l,float3 world,float2 u,LightConnection sample) {
+#endif
     if(l.position.w==0.) {
         let axis=normalize(-l.direction.xyz);
         let half_sine=sin(l.params.y*.5);
@@ -131,46 +151,60 @@ LightConnection emitter_sample_non_area<V:IVariant>(LightValues l,float3 world,f
         let perpendicular=cross(axis,sample.direction);
         if(dot(axis,sample.direction)>0. && dot(perpendicular,perpendicular)<=sine*sine) {
             sample.pdf=1./(4.*REG_PI*half_sine*half_sine);
+#ifdef VORK_FACE_IMAGES
+            sample.radiance=l.radiance.rgb*emitter_profile<V>(l,-sample.direction,words)/(REG_PI*sine*sine);
+#else
             sample.radiance=l.radiance.rgb*emitter_profile<V>(l,-sample.direction,material_words)/(REG_PI*sine*sine);
+#endif
         }
         return sample;
     }
-    let delta=l.position.xyz-world;
-    let squared=dot(delta,delta);
-    let radius=l.params.y;
-    // A physical outward-emitting sphere does not illuminate its interior.
-    if(squared<=radius*radius) return sample;
-    let center_distance=sqrt(squared);
-    let ratio=radius*radius/squared;
-    let cos_max=sqrt(max(1.-ratio,0.));
-    sample.direction=emitter_cone_direction(delta/center_distance,ratio/(1.+cos_max),u.x,u.y);
-    let along=dot(delta,sample.direction);
-    let perpendicular=cross(delta,sample.direction);
-    let discriminant=radius*radius-dot(perpendicular,perpendicular);
-    sample.distance=along-sqrt(max(discriminant,0.));
+    sample.direction=sample_local_emitter(l,world,u,sample.distance,sample.pdf);
+    if(sample.pdf<=0.) return sample;
     sample.endpoint=world+sample.direction*sample.distance;
-    sample.pdf=(1.+cos_max)/(REG_TAU*ratio);
-    sample.radiance=l.radiance.rgb/(4.*REG_PI*REG_PI*radius*radius)
-        *emitter_window(l,world,sample.direction)*emitter_profile<V>(l,-sample.direction,material_words);
+#ifdef VORK_FACE_IMAGES
+    sample.radiance=local_emitter_radiance<V>(l,world,sample.direction,sample.distance,words);
+#else
+    sample.radiance=local_emitter_radiance<V>(l,world,sample.direction,sample.distance,material_words);
+#endif
     return sample;
 }
 
 // Conditional source measure. Discrete source-selection probability remains in
 // the consumer, never folded into these shape PDFs. Delta radiance is the
 // integrated connection weight (a unit probability mass, no sr^-1 density).
+#ifdef VORK_FACE_IMAGES
+LightConnection emitter_sample_li_no_spread<V:IVariant>(LightValues l,LightConnection sample,float3 world,float2 u,EmitterProposal proposal,StructuredBuffer<uint> words) {
+#else
 LightConnection emitter_sample_li_no_spread<V:IVariant>(LightValues l,LightConnection sample,float3 world,float2 u,EmitterProposal proposal) {
+#endif
     if(sample.delta) {
-        sample.direction=emitter_direction(l,world,u,sample.distance);
+        // Delta lights have neither a surface nor an angular extent.
+        sample.direction=normalize(-l.direction.xyz);
+        sample.distance=REG_FP32_MAX;
+        if(l.position.w>0.) {
+            let delta=l.position.xyz-world;
+            sample.distance=length(delta);
+            sample.direction=sample.distance>0. ? delta/sample.distance : float3(0.);
+        }
         if(l.position.w>0.) {sample.endpoint=world+sample.direction*sample.distance;}
+#ifdef VORK_FACE_IMAGES
+        sample.radiance=l.radiance.rgb*emitter_profile<V>(l,-sample.direction,words);
+#else
         sample.radiance=l.radiance.rgb*emitter_profile<V>(l,-sample.direction,material_words);
+#endif
         if(l.position.w>0.) {
             let squared=sample.distance*sample.distance;
             let denominator=4.*REG_PI*squared;
-            sample.radiance=denominator>0. ? sample.radiance/denominator*emitter_window(l,world,sample.direction) : float3(0.);
+            sample.radiance=denominator>0. ? sample.radiance/denominator*emitter_window(l,world,sample.direction,sample.distance) : float3(0.);
         }
         return sample;
     }
+#ifdef VORK_FACE_IMAGES
+    if(l.position.w<3.) return emitter_sample_non_area<V>(l,world,u,sample,words);
+#else
     if(l.position.w<3.) return emitter_sample_non_area<V>(l,world,u,sample);
+#endif
     // Area rectangle or ellipse (unspread).
     if(dot(l.direction.xyz,world-l.position.xyz)<=0.) return sample;
     let normal=cross(l.emitter_u.xyz,l.emitter_v.xyz);
@@ -190,8 +224,14 @@ LightConnection emitter_sample_li_no_spread<V:IVariant>(LightValues l,LightConne
             let phi=REG_TAU*u.y;
             offset=r*float2(cos(phi),sin(phi));
         }
+#ifdef VORK_FACE_IMAGES
+        let from_center=offset.x*l.emitter_u.xyz+offset.y*l.emitter_v.xyz;
+        sample.endpoint=l.position.xyz+from_center;
+        let delta=(l.position.xyz-world)+from_center;
+#else
         sample.endpoint=l.position.xyz+offset.x*l.emitter_u.xyz+offset.y*l.emitter_v.xyz;
         let delta=sample.endpoint-world;
+#endif
         let d2=dot(delta,delta);
         sample.distance=sqrt(d2);
         if(!(sample.distance>0.)) return sample;
@@ -200,19 +240,28 @@ LightConnection emitter_sample_li_no_spread<V:IVariant>(LightValues l,LightConne
         if(!(denom>0.)) return sample;
         sample.pdf=d2/denom;
     }
+#ifdef VORK_FACE_IMAGES
+    let profile=emitter_profile<V>(l,-sample.direction,words);
+    let window=emitter_window(l,world,sample.direction,sample.distance);
+    if(!V.has_emitter_profiles || asuint(l.radiance.w)==0u)
+        sample.radiance=l.radiance.rgb*profile/(REG_PI*area)*window;
+    else sample.radiance=panel_radiance(l.radiance.rgb,emitter_ray_face<V>(l,world,sample.direction,words),profile,1./(REG_PI*area),window);
+#else
     sample.radiance=l.radiance.rgb*emitter_profile<V>(l,-sample.direction,material_words)/(REG_PI*area)
-        *emitter_window(l,world,sample.direction);
+        *emitter_window(l,world,sample.direction,sample.distance);
+#endif
     return sample;
 }
 
 #ifdef VORK_PATH_SURFACE_SLANG_OUTLINE
 [noinline]
 #endif
-LightConnection emitter_sample_li<V:IVariant>(LightValues l,uint identity,float3 world,float2 u,uint sample_index,EmitterProposal proposal) {
+LightConnection emitter_sample_li<V:IVariant>(LightValues l,uint identity,float3 world,float2 u,uint sample_index,EmitterProposal proposal,bool center=false) {
     LightConnection sample={};sample.identity=identity;sample.sample_index=sample_index;sample.delta=emitter_delta(l);
 #ifndef VORK_NO_AREA_SPREAD
     if(l.position.w==3. && l.emitter_v.w!=0.) {
         if(l.emitter_v.w<0.) return spread_parallel_li<V>(l,world,sample,material_words);
+        if(center) return spread_center_li<V>(l,world,sample,material_words);
         let f=spread_frame(l,world);
         let region=spread_region(f);
         if(region.area<=0.) return sample;
@@ -227,7 +276,12 @@ LightConnection emitter_sample_li<V:IVariant>(LightValues l,uint identity,float3
         return sample;
     }
 #endif
+    if(center) u=l.position.w==3. && l.emitter_u.w==0. ? float2(.5) : float2(0.);
+#ifdef VORK_FACE_IMAGES
+    return emitter_sample_li_no_spread<V>(l,sample,world,u,proposal,material_words);
+#else
     return emitter_sample_li_no_spread<V>(l,sample,world,u,proposal);
+#endif
 }
 
 LightConnection emitter_sample_li<V:IVariant>(LightValues l,uint identity,float3 world,float2 u,uint sample_index=0u) {
@@ -238,17 +292,21 @@ LightConnection emitter_sample_li<V:IVariant>(LightValues l,uint identity,float3
 // Analytic secondary-response approximation: one central source connection.
 // Shape construction still belongs to the physical sampler (including the
 // first sphere surface), independently of this consumer's quadrature policy.
-LightConnection emitter_center_li<V:IVariant>(LightValues light,uint identity,float3 world,uint sample_index=0u) {
+LightConnection emitter_center_li<V:IVariant>(LightValues light,uint identity,float3 world,uint sample_index=0u,float3 receiver_normal=float3(0.)) {
     LightConnection sample={};sample.identity=identity;sample.sample_index=sample_index;sample.delta=emitter_delta(light);
-#ifndef VORK_NO_AREA_SPREAD
-    if(light.position.w==3. && light.emitter_v.w!=0.) {
-        if(light.emitter_v.w<0.) return spread_parallel_li<V>(light,world,sample,material_words);
-        return spread_center_li<V>(light,world,sample,material_words);
+    if(emitter_two_sided_interior(light,world) && !sample.delta && any(receiver_normal!=float3(0.))) {
+        // Central quadrature for diffuse irradiance under full spherical coverage:
+        // integral of the cosine over a hemisphere is pi.
+        sample.direction=normalize(receiver_normal);
+        sample.distance=emitter_exit_distance(light.position.xyz-world,light.params.y,sample.direction);
+        if(sample.distance<=0.) return sample;
+        sample.endpoint=world+sample.direction*sample.distance;
+        sample.pdf=1./REG_PI;
+        sample.radiance=local_emitter_radiance<V>(light,world,sample.direction,sample.distance,material_words);
+        return sample;
     }
-#endif
-    let u=light.position.w==3. && light.emitter_u.w==0. ? float2(.5) : float2(0.);
     EmitterProposal proposal={};
-    return emitter_sample_li_no_spread<V>(light,sample,world,u,proposal);
+    return emitter_sample_li<V>(light,identity,world,float2(0.),sample_index,proposal,true);
 }
 
 // Antithetic pairs (hair) reflect a sampled point through the centre of the

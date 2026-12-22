@@ -132,7 +132,7 @@ pub(crate) struct PixelTool {
 pub(crate) fn pixel_tool() -> Option<&'static PixelTool> {
     static PIXEL_TOOL: OnceLock<Option<PixelTool>> = OnceLock::new();
     PIXEL_TOOL.get_or_init(|| {
-        let output = vork_inputs::tool_output("ffmpeg", &["-version"]).ok()?;
+        let output = crate::decoder_output(&["-version"]).ok()?;
         if !output.status.success() {
             return None;
         }
@@ -416,9 +416,10 @@ impl MediaRevision {
             "color_transfer,color_primaries,color_space,channels:stream_tags=alpha_mode:",
             "stream_side_data=side_data_type,rotation:stream_disposition=attached_pic:format=format_name,duration"
         );
-        let mut cmd = vork_inputs::tool_command("ffprobe");
+        let mut cmd = crate::tool_command("ffprobe");
         cmd.args(["-v", "error", "-show_library_versions", "-show_entries", fields, "-of", "json"]);
-        let output = self.attach(&mut cmd)?.output()?;
+        let output = self.attach(&mut cmd)?.output()
+            .map_err(|e| crate::process::launch_error(cmd.get_program(), e))?;
         ensure!(output.status.success(), "cannot probe {}: {}", self.original.display(),
             String::from_utf8_lossy(&output.stderr).trim());
         let probe: serde_json::Value = serde_json::from_slice(&output.stdout)?;
@@ -577,7 +578,7 @@ fn has_fd_input(protocols: &str) -> bool {
 
 fn require_fd_protocol(program: &std::ffi::OsStr) -> Result<()> {
     let output = vork_inputs::tool_output(program, &["-hide_banner", "-protocols"])
-        .with_context(|| format!("check input protocols for {}", program.to_string_lossy()))?;
+        .map_err(|e| crate::process::launch_error(program, e))?;
     let protocols = String::from_utf8_lossy(&output.stdout);
     ensure!(
         output.status.success() && has_fd_input(&protocols),

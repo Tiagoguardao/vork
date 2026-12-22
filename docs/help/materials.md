@@ -1,10 +1,18 @@
 MATERIALS
 A 2D path or text node can bind a material to its fill or stroke. See vork help paint for the fragment entry and coordinates.
 Use std/openpbr (the default) for constant, image and named attribute inputs.
+Keep built-in std material programs for the looks they already provide. For a
+procedural surface, use a material graph to feed noise, ramps, math,
+mixes and sampled textures into OpenPBR. Use custom Slang when the graph cannot
+express the required surface or stage. Standard Previs uses clay shading.
+To see graph colours in a raster preview, use std/final or set shading to material in a custom profile.
+Graphs avoid per-material Slang compilation. On Rex, replacing large procedural
+programs cut the first picture from 471 s to 165 s on an L4 with no prebuilt shaders.
+In a five-material benchmark, moving one noise-and-ramp surface to a graph
+increased median frame time by about 4–5% across four GPU and driver configurations.
+See vork help materials --all for graph syntax.
 Instance attributes are equal-length columns in node.instances.attributes. Bind a column by name and read it with Attribute<T> using float, int or uint scalars or vectors of up to four components. Use the node.instances.ids u32 buffer to match surviving instances across row reordering and compaction. Each live ID must be unique. A birth uses its current pose for motion history. Omitting ids matches by row.
 Bind material.inputs.impacts = {"buffer":"impacts"} to read impacts_load(i) and impacts_count in surface or lit.
-Custom logic needs a surface program. Data bindings share shipped code.
-Custom surfaces can add first-render compilation.
 OpenPBR names emission_luminance in cd/m², but vork uses its value directly as
 scene-linear radiance. emission_color is linear RGB.
 Coat absorption follows the refracted path. coat_color tints beneath the coat, including emission; coat_darkening reduces
@@ -16,7 +24,7 @@ vork help field material.inputs. For one input, use vork help field std/openpbr.
 For terrain material inputs and bindings, use vork help std/soil, std/stone or std/ground.
 Image inputs bind {"image": name}; std/openpbr uses TEXCOORD_0 (the UV attribute exposed by std builders and imported assets), red for scalar inputs
 and RGB for colour. Add attribute and/or factor to multiply their linear values, e.g. {"image":"cloth","attribute":"COLOR_0","factor":[1,0.8,0.6]}.
-With an image, channel selects the sampled image component. With only an attribute, it selects the attribute component. Custom UV transforms need a program.
+With an image, channel selects the sampled image component. With only an attribute, it selects the attribute component.
 For tiled colour textures and rotated normal maps, see vork help images.
 For true displacement, subdivide the mesh or supply a dense grid. Bind a height
 image and UV attribute (e.g. TEXCOORD_0) to an authored program with surface and displace stages.
@@ -35,6 +43,31 @@ report the Beer-only approximation for scattering.
 
 <!-- all -->
 MATERIAL REFERENCE
+Material graphs use material.graph in place of material.program and material.inputs.
+Put named operations in graph.nodes and an open_pbr_surface terminal in graph.surface.
+Set an input to {"node":"name"} to wire a node's result into it, or use a literal of
+the port's type. Colours are linear RGB. noise3d uses undeformed object-local
+position by default, so its pattern stays on a moving or deforming mesh.
+Representable constant and direct UV0 image graphs use the native OpenPBR table.
+
+Put this material at materials.mottled, assign "materials":["mottled"] on a mesh,
+and render with --profile std/path. The ramp turns the noise into a base colour.
+Roughness stays constant.
+
+```text
+{
+  "graph": {
+    "nodes": {
+      "grain": {"op":"noise3d","scale":12},
+      "tint": {"op":"ramp","in":{"node":"grain"},
+               "knots":[[0,[0.04,0.02,0.01]],[1,[0.55,0.24,0.06]]]}
+    },
+    "surface": {"op":"open_pbr_surface","base_color":{"node":"tint"},
+                "specular_roughness":0.45}
+  }
+}
+```
+
 Solid glass requires closed mesh boundaries; model hollow vessels with a shell.
 Assign material.priority for overlapping solids (vork help field material.priority).
 The owner supplies IOR/absorption; lower-priority boundaries pass through. In std/path,

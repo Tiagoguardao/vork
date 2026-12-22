@@ -104,16 +104,11 @@ pub(crate) fn analytic_sources(lights: &[Light]) -> Vec<Source> {
                 upper[axis] = upper[axis].next_up().min(f32::MAX);
             }
         }
-        let power = light.radiance[..3]
-            .iter()
-            .zip(crate::constants::LUMINANCE_REC709)
-            .map(|(&v, c)| f64::from(v) * f64::from(c))
-            .sum::<f64>();
         out.push(Source {
             kind: Kind::Analytic,
             identity: identity as u32,
             bounds: (lower, upper),
-            power: power.max(0.),
+            power: light.selection_power(),
             infinite: kind == 0,
             emission_cone: (kind == 3 && light.emitter_v[3] != 0.).then(||
                 (Vec3::from_slice(&light.direction), light.emitter_v[3].max(0.).atan())),

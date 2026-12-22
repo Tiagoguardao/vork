@@ -512,10 +512,13 @@ pub struct Renderer {
     scattering_fits: OnceLock<wgpu::TextureView>,
     coated_scattering_fits: OnceLock<wgpu::TextureView>,
 }
+#[doc(hidden)]
+pub enum SetupActivity { Reopen, Archive, PathArchive, Checkpoint, Warmup }
+
 #[derive(Clone, Copy)]
 enum DeviceMode {
     Hardware,
-    Setup(Option<fn(&str, &Path)>),
+    Setup(Option<fn(&str, &Path)>, fn(SetupActivity) -> Result<()>),
     Noop(NoopWork),
 }
 
@@ -1521,11 +1524,15 @@ fn plan_warmup(tier: SetupTier, backend: SetupBackend, policy: CheckpointPolicy)
             let raster = catalogue.into_iter().filter(|phase| {
                 !matches!(phase, WarmPhase::Compute(_) | WarmPhase::CommonStages | WarmPhase::PathEngines { .. })
             }).collect();
-            steps.extend([
-                WarmStep::Phase(WarmPhase::CommonStages),
-                WarmStep::ExhaustiveRasterWithPathPrep(raster),
-                WarmStep::Phase(WarmPhase::PathEngines { exhaustive: true, medium_prepared: separate_medium }),
-            ]);
+            steps.push(WarmStep::Phase(WarmPhase::CommonStages));
+            steps.push(WarmStep::ExhaustiveRasterWithPathPrep(raster));
+            if separate_medium {
+                // Retire the raster pipelines and their driver cache segments
+                // before compiling Path libraries. The sealed archive keeps
+                // their recipes without retaining the live graphics objects.
+                steps.push(WarmStep::SealAndReopen { label: "raster catalogue", detail: None });
+            }
+            steps.push(WarmStep::Phase(WarmPhase::PathEngines { exhaustive: true, medium_prepared: separate_medium }));
             steps
         }
     }
@@ -1649,7 +1656,9 @@ mod warmup_plan_tests {
         let medium = with_path.iter().position(|step| matches!(step, WarmStep::Phase(WarmPhase::MediumFirstOutputs)))
             .expect("Vulkan All with path seals medium first outputs");
         assert!(matches!(with_path[medium + 1], WarmStep::SealAndReopen { label: "medium first outputs", .. }));
-        assert!(with_path.contains(&WarmStep::Phase(WarmPhase::PathEngines { exhaustive: true, medium_prepared: true })));
+        let raster = with_path.iter().position(|step| matches!(step, WarmStep::ExhaustiveRasterWithPathPrep(_))).unwrap();
+        let path = with_path.iter().position(|step| matches!(step, WarmStep::Phase(WarmPhase::PathEngines { exhaustive: true, medium_prepared: true }))).unwrap();
+        assert!(with_path[raster + 1..path].iter().any(|step| matches!(step, WarmStep::SealAndReopen { .. })));
 
         for (backend, policy) in [
             (SetupBackend::Vulkan { path: false }, CheckpointPolicy::VulkanBatch { record_seed_coverage: false, reopenable: true }),
@@ -1765,6 +1774,23 @@ impl Renderer {
         }
     }
 
+    /// Finish both asynchronous opens before leaving supervised cache admission.
+    #[doc(hidden)]
+    pub fn resolve_setup_caches(&self) -> Result<()> {
+        self.prepare_path_cache();
+        let _ = self.compiler.cache_report();
+        if let DeviceMode::Setup(_, activity) = self.mode { activity(SetupActivity::PathArchive)?; }
+        #[cfg(any(target_os = "linux", windows))]
+        if self.setup_path_backend() == Some(wgpu::Backend::Vulkan) {
+            let _ = self.path_libraries.compiler(&self.device);
+        }
+        #[cfg(target_os = "macos")]
+        if self.setup_path_backend() == Some(wgpu::Backend::Metal) {
+            let _ = self.metal_path_archive();
+        }
+        Ok(())
+    }
+
     /// Bake the install cache through the same reopen boundary as a render.
     pub fn install_setup(self, tier: SetupTier) -> Result<()> {
         self.install_setup_for(tier, false)
@@ -1847,7 +1873,7 @@ impl Renderer {
         self.prepare_path_cache();
         self.warm_slang_stdlib()?;
         if metal_batch { self.compiler.save_batch_at_finish(); }
-        for step in &plan {
+        for (index, step) in plan.iter().enumerate() {
             match step {
                 WarmStep::SealAndReopen { label, detail } => {
                     let mut save = self.finish_shader_warmup()
@@ -1856,9 +1882,27 @@ impl Renderer {
                         save = save.with_context(|| detail.clone());
                     }
                     save?;
+                    if let DeviceMode::Setup(_, activity) = mode { activity(SetupActivity::Reopen)?; }
                     drop(self);
                     self = pollster::block_on(Self::create(DeviceNeeds::ALL, mode))?;
-                    self.prepare_path_cache();
+                    // Metal seals each graphics batch separately. Do not open,
+                    // settle and verify an unrelated Path archive at every seal.
+                    let raster_only = metal_batch && plan[index + 1..].iter()
+                        .take_while(|step| !matches!(step, WarmStep::SealAndReopen { .. }))
+                        .all(|step| matches!(step, WarmStep::Phase(
+                            WarmPhase::CameraAll | WarmPhase::BuiltinGeometry { .. } | WarmPhase::LayeredTable
+                            | WarmPhase::RasterCommon | WarmPhase::Ffmpeg | WarmPhase::CanvasWorld
+                        )));
+                    if let DeviceMode::Setup(_, activity) = mode {
+                        if raster_only {
+                            let _ = self.compiler.cache_report();
+                        } else {
+                            self.resolve_setup_caches()?;
+                        }
+                        activity(SetupActivity::Warmup)?;
+                    } else if !raster_only {
+                        self.prepare_path_cache();
+                    }
                     if metal_batch { self.compiler.save_batch_at_finish(); }
                 }
                 step => self.run_warmup_step(step)?,
@@ -1981,7 +2025,9 @@ impl Renderer {
             }
         }
         self.compiler.settle()?;
+        if let DeviceMode::Setup(_, activity) = self.mode { activity(SetupActivity::Checkpoint)?; }
         self.compiler.checkpoint_setup_cache()?;
+        if let DeviceMode::Setup(_, activity) = self.mode { activity(SetupActivity::Warmup)?; }
         if let Some(line) = trace_line && std::env::var_os("VORK_TRACE_OPEN").is_some() {
             vork_slang::progress::line(line.into());
         }
@@ -2078,7 +2124,9 @@ impl Renderer {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             if let Some(path) = self.path_libraries.opened_cache() {
                 path.settle()?;
+                if let DeviceMode::Setup(_, activity) = self.mode { activity(SetupActivity::Checkpoint)?; }
                 path.checkpoint_setup_cache()?;
+                if let DeviceMode::Setup(_, activity) = self.mode { activity(SetupActivity::Warmup)?; }
             }
             if trace { vork_slang::progress::line("setup first-picture checkpoint saved".into()); }
             std::thread::scope(|scope| -> Result<()> {
@@ -2184,11 +2232,11 @@ impl Renderer {
         if matches!(self.setup_backend, SetupBackend::Vulkan { .. }) {
             self.compiler.settle()?;
             self.errors.check()?;
+            let path = self.path_libraries.opened_cache();
+            if let Some(path) = path { path.settle()?; }
+            if let DeviceMode::Setup(_, activity) = self.mode { activity(SetupActivity::Checkpoint)?; }
             self.compiler.checkpoint_setup_cache()?;
-            if let Some(path) = self.path_libraries.opened_cache() {
-                path.settle()?;
-                path.checkpoint_setup_cache()?;
-            }
+            if let Some(path) = path { path.checkpoint_setup_cache()?; }
             return Ok(());
         }
         self.settle_pipelines()?;
@@ -2196,7 +2244,11 @@ impl Renderer {
             self.compiler.verify_saved(&self.compiler.cache_report().path)?;
         }
         #[cfg(target_os = "macos")]
-        if let Some(path) = self.opened_metal_path_archive() {
+        // Admission also opens Path for a raster-only batch. A fresh,
+        // unused archive has no blob until its first pipeline is created.
+        if let Some(path) = self.opened_metal_path_archive()
+            && (path.created() != 0 || matches!(path.cache_report().admission, pipelines::Admission::Accepted { .. }))
+        {
             path.verify_saved(&path.cache_report().path)?;
         }
         Ok(())
@@ -2276,6 +2328,7 @@ impl Renderer {
             _ if cfg!(target_os = "macos") => report!("FFmpeg: missing or unusable; native VideoToolbox MP4 is ready without FFmpeg; MOV fallback needs ffmpeg prores_ks (brew install ffmpeg). Encoder availability is checked when opening video output."),
             _ => report!("FFmpeg: missing or unusable; required for MP4/MOV, including Linux native NVENC muxing. Install ffmpeg (Ubuntu: sudo apt install ffmpeg; Windows: winget install Gyan.FFmpeg, or extract ffmpeg-release-essentials.zip from https://www.gyan.dev/ffmpeg/builds/ and add its bin folder to PATH). PNG/EXR remain available."),
         }
+        if let DeviceMode::Setup(_, activity) = self.mode { activity(SetupActivity::Archive)?; }
         let cache = self.compiler.cache_report();
         self.errors.check()?;
         report!("Cache: {}", cache.path.parent().unwrap_or(&cache.path).display());
@@ -2425,8 +2478,16 @@ impl Renderer {
     }
     /// Open the default adapter for setup using the same admission policy as rendering.
     #[doc(hidden)]
-    pub fn new_for_setup(prepare_seed: Option<fn(&str, &Path)>) -> Result<Self> {
-        pollster::block_on(Self::create(DeviceNeeds::ALL, DeviceMode::Setup(prepare_seed)))
+    pub fn new_for_setup(
+        prepare_seed: Option<fn(&str, &Path)>,
+        acquire: &mut (dyn FnMut(&Path) -> Result<()> + Send),
+        activity: fn(SetupActivity) -> Result<()>,
+    ) -> Result<Self> {
+        let loss = failure::SessionLoss::default();
+        let health = vork_encode::gpu_memory::DeviceHealth::new(loss.clone());
+        health.checked(pollster::block_on(Self::create_device_with_owner(
+            DeviceNeeds::ALL, DeviceMode::Setup(prepare_seed, activity), loss, None, Some(acquire),
+        )))
     }
 
     /// Whether this renderer's device provides `needs`.
@@ -2889,6 +2950,14 @@ impl Renderer {
         needs: DeviceNeeds, mode: DeviceMode, loss: failure::SessionLoss,
         target: Option<(&disk_cache::RasterCapabilities, bool)>,
     ) -> Result<Self> {
+        Self::create_device_with_owner(needs, mode, loss, target, None).await
+    }
+
+    async fn create_device_with_owner(
+        needs: DeviceNeeds, mode: DeviceMode, loss: failure::SessionLoss,
+        target: Option<(&disk_cache::RasterCapabilities, bool)>,
+        acquire: Option<&mut (dyn FnMut(&Path) -> Result<()> + Send)>,
+    ) -> Result<Self> {
         #[cfg(target_os = "macos")]
         crate::metal_libraries::install();
         let caps = target.map(|(caps, _)| caps);
@@ -2908,11 +2977,24 @@ impl Renderer {
         let residency = gpu_memory::ledger(&device);
         let device_ms = device_start.elapsed().as_secs_f64() * 1000.;
         let cache_start = Instant::now();
+        // Reopens retain the producer lease, so they have no acquisition
+        // callback to mark the transition from device creation to cache I/O.
+        if acquire.is_none() && let DeviceMode::Setup(_, activity) = mode {
+            activity(SetupActivity::Archive)?;
+        }
         let disk_cache = disk_cache::Store::new(&info, &device);
         let cache_mode = pipelines::Mode::for_device(mode, info.backend, &device);
         let native_cache = matches!(cache_mode, pipelines::Mode::Native);
+        // Serialize only producers for this device. Open after ownership
+        // so a waiter sees the last producer's completed checkpoints.
+        if native_cache && disk_cache::disk_cache_enabled()
+            && let Some(acquire) = acquire
+            && let Some(path) = disk_cache.setup_cache_path(&device, &info)
+        {
+            acquire(&path)?;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        if let DeviceMode::Setup(Some(prepare)) = mode
+        if let DeviceMode::Setup(Some(prepare), _) = mode
             && native_cache
             && let Some((key, directory)) = disk_cache::pending_seed_download(&device, &info)
         {
@@ -2994,7 +3076,7 @@ impl Renderer {
             adapter_info: info,
             // Reopening between warmup batches must not repeat an offline lookup.
             mode: match mode {
-                DeviceMode::Setup(_) => DeviceMode::Setup(None),
+                DeviceMode::Setup(_, activity) => DeviceMode::Setup(None, activity),
                 other => other,
             },
             needs,
@@ -3191,6 +3273,10 @@ impl Renderer {
         #[cfg(target_os = "macos")]
         if let Some(path) = self.opened_metal_path_archive() {
             path.settle()?;
+        }
+        if let DeviceMode::Setup(_, activity) = self.mode { activity(SetupActivity::Checkpoint)?; }
+        #[cfg(target_os = "macos")]
+        if let Some(path) = self.opened_metal_path_archive() {
             path.save()?;
         }
         self.errors.check()?;
@@ -3312,6 +3398,7 @@ impl Renderer {
         #[cfg(not(any(test, feature = "test-support")))]
         let experimental_media = false;
         scene.validate()?;
+        pack_surface_graphs(&mut scene)?;
         if scene.render.settings.integrator.is_path() && !self.check_only() {
             self.prepare_path_cache();
         }
@@ -3539,6 +3626,27 @@ pub fn validate(scene: &Scene) -> Result<()> {
 fn validate_revision(scene: &Scene) -> Result<()> {
     scene.validate_for_session_open()?;
     validate_renderer_support(scene)
+}
+
+// Only the installed world is normalized. The document keeps its graph for
+// edits, diagnostics and profile selection on later pictures.
+fn pack_surface_graphs(scene: &mut Scene) -> Result<()> {
+    let mut records = Vec::new();
+    for (name, material) in &scene.materials {
+        if let Some(graph) = &material.graph
+            && let Some(inputs) = graph.openpbr_inputs(&format!("materials.{name}.graph"), &scene.images)
+                .map_err(anyhow::Error::msg)?
+        {
+            records.push((name.clone(), inputs));
+        }
+    }
+    for (name, inputs) in records {
+        let material = scene.materials.get_mut(&name).unwrap();
+        material.program = "std/openpbr".into();
+        material.inputs = inputs;
+        material.graph = None;
+    }
+    Ok(())
 }
 
 fn validate_renderer_support(scene: &Scene) -> Result<()> {
@@ -4273,9 +4381,11 @@ fn inspect_sources_with(scene: &Scene, base: &Path, identity: InputIdentity, ope
     // each rendered image's in the loop below.
     let mut pending: Vec<&str> = scene.compositor().iter().map(|entry|entry.material().as_str()).collect();
     let mut images = std::collections::BTreeSet::new();
-    fn sources<'a>(nodes: &'a [vork_scene::v2::Node], paths: &mut std::collections::BTreeMap<&'a str, String>, images: &mut std::collections::BTreeSet<&'a str>, materials: &mut Vec<&'a str>) {
+    fn sources<'a>(nodes: &'a [vork_scene::v2::Node], paths: &mut std::collections::BTreeMap<&'a str, String>, light_images: &mut std::collections::BTreeSet<&'a str>, images: &mut std::collections::BTreeSet<&'a str>, materials: &mut Vec<&'a str>, parent_mask: u32, parent_dynamic: bool, animated: &mut impl FnMut(&str) -> Result<bool>) -> Result<()> {
         use vork_scene::v2::NodeKind;
         for node in nodes {
+            let mask = parent_mask & lights::object_visibility_mask(&node.visibility);
+            let dynamic = parent_dynamic || node.has_clock() || node.target.is_some() || animated(&node.name)?;
             for layer in &node.animation {
                 if let Some(file) = layer.clip.as_ref().and_then(|clip| clip.file.as_deref()) {
                     paths.entry(file).or_insert_with(|| format!("node {:?}.animation.clip.file", node.name));
@@ -4291,16 +4401,35 @@ fn inspect_sources_with(scene: &Scene, base: &Path, identity: InputIdentity, ope
                 }
                 NodeKind::Mesh {materials:bindings,..} => materials.extend(bindings.iter().map(String::as_str)),
                 NodeKind::Camera {material:Some(material),..} => materials.push(material),
-                NodeKind::Light {image,material,medium,..} => {
-                    images.extend(image.iter().map(String::as_str));
+                NodeKind::Light {image,face_image,material,medium,..} => {
+                    light_images.extend(image.iter().map(String::as_str));
+                    // Even hidden assets can belong to a dynamic plan. Seal an
+                    // existing file for export without requiring it for a disabled light.
+                    images.extend(face_image.iter().map(String::as_str));
+                    if dynamic || mask & (constants::RAY_DIFFUSE | constants::RAY_SPECULAR) != 0 { light_images.extend(face_image.iter().map(String::as_str)); }
                     materials.extend(material.iter().chain(medium).map(String::as_str));
                 }
                 _ => {}
             }
-            sources(&node.children, paths, images, materials);
+            sources(&node.children, paths, light_images, images, materials, mask, dynamic, animated)?;
         }
+        Ok(())
     }
-    sources(&scene.nodes, &mut paths, &mut images, &mut pending);
+    let mut light_images = std::collections::BTreeSet::new();
+    let mut bound_tracks = None;
+    sources(&scene.nodes, &mut paths, &mut light_images, &mut images, &mut pending, constants::RAY_VISIBILITY_ALL, false, &mut |name| {
+        let tracks = match &bound_tracks {
+            Some(tracks) => tracks,
+            None => bound_tracks.insert(scene.resolved_tracks()?.into_iter().filter_map(|(_,target)| match target {
+                vork_scene::v2::TrackTarget::Node {node, ..} => Some(node),
+                _ => None,
+            }).collect::<std::collections::BTreeSet<_>>()),
+        };
+        Ok(tracks.contains(name))
+    })?;
+    let required_light_files: std::collections::BTreeSet<_> = light_images.iter()
+        .filter_map(|name| scene.images.get(*name)?.file.as_ref()).map(|file| base.join(file)).collect();
+    images.extend(light_images);
     let mut inline_views = Vec::new();
     for view in &views {
         match view {
@@ -4350,18 +4479,14 @@ fn inspect_sources_with(scene: &Scene, base: &Path, identity: InputIdentity, ope
     let mut visited_images = std::collections::BTreeSet::new();
     for material in &inline_views {
         programs.insert(material.program.as_str());
-        images.extend(material.inputs.values().filter_map(|input|match input {
-            vork_scene::v2::Input::Texture(binding) => Some(binding.image.as_str()), _ => None,
-        }));
+        images.extend(material.image_names().map(String::as_str));
     }
     loop {
         while let Some(name) = pending.pop() {
             if !materials.insert(name) {continue;}
             let Some(material) = scene.materials.get(name) else {continue};
             programs.insert(material.program.as_str());
-            images.extend(material.inputs.values().filter_map(|input|match input {
-                vork_scene::v2::Input::Texture(binding) => Some(binding.image.as_str()), _ => None,
-            }));
+            images.extend(material.image_names().map(String::as_str));
         }
         for &name in &images {
             if !visited_images.insert(name) {continue;}
@@ -4437,7 +4562,7 @@ fn inspect_sources_with(scene: &Scene, base: &Path, identity: InputIdentity, ope
                     opened.revision(&path)?;
                     return Ok(());
                 }
-                let allows_missing = !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ies"));
+                let allows_missing = !required_light_files.contains(&path) && !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ies"));
                 if allows_missing { optional_stills.insert(path.clone()); }
                 match opened.files.source(&path).open_regular() {
                     Ok(_) => {}
@@ -4534,7 +4659,7 @@ fn inspect_sources_with(scene: &Scene, base: &Path, identity: InputIdentity, ope
         inputs.paths.extend(scene.buffers.values().filter_map(|buffer| buffer.file.as_ref()).map(|file| base.join(file)));
     }
     vork_scene::v2::diagnostics::joined(errors).map_err(failure::scene)?;
-    for path in container_dependencies { inputs.optional_stills.remove(&path); }
+    for path in container_dependencies.into_iter().chain(required_light_files) { inputs.optional_stills.remove(&path); }
     Ok(inputs)
 }
 pub fn load(path: &Path) -> Result<Scene> {
@@ -4647,6 +4772,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn missing_rectangle_face_files_are_reported_together() -> Result<()> {
+        let scene = v2::from_test_value(serde_json::json!({"version":2,"nodes":[
+            {"type":"camera","name":"camera"},
+            {"type":"light","shape":"rectangle","face_image":{"file":"missing-softbox-A.png"}},
+            {"type":"light","shape":"rectangle","face_image":{"file":"missing-softbox-B.png"}}
+        ]}))?;
+        let error = inspect_files(&scene, Path::new("."), InputIdentity::Export, &Default::default())
+            .expect_err("both face images are required");
+        let message = format!("{error:#}");
+        assert!(message.contains("missing-softbox-A.png") && message.contains("missing-softbox-B.png"), "{message}");
+        Ok(())
+    }
 
     #[test]
     fn export_identity_of_a_rendered_image_is_its_worlds_inputs() -> Result<()> {

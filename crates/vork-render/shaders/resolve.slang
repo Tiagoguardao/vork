@@ -492,7 +492,7 @@ void resolve_pixel(uint3 gid) {
     // control exports consume the fused raster samples here.
     if (fused_controls && final_sample && (flags&controls)!=0u) {
         raster_controls=sample_controls(p,raster_depth,raster_ids,raster_normals,raster_ambient,raster_motion,raster_samples);
-        resolve_emitter_controls(raster_controls,gid.xy,size,frame,control_lights,control_material_words);
+        resolve_visible_controls(raster_controls,gid.xy,size,frame,control_lights,control_material_words);
     }
     if ((flags&(REG_OUTPUT_GPU_COLOR|REG_OUTPUT_COLOR_PLANE|REG_OUTPUT_FLOAT_COLOR|REG_OUTPUT_FLOAT_NOISY))!=0u) {
         float3 linear;float alpha;float4 associated;float4 noisy=float4(0.);
@@ -531,7 +531,12 @@ void resolve_pixel(uint3 gid) {
     }
     if (!final_sample || (flags&controls)==0u) {return;}
     // Analytic camera emitters have a finite depth without a mesh object ID.
-    let z=control_depth(p).x;let has_depth=z<1.;var id=0u;if (has_depth) {id=control_ids(p).x&REG_INDIRECT_ID_MASK;}
+    let z=control_depth(p).x;let has_depth=z<1.;var packed_ids=0u;
+    if (has_depth) {packed_ids=control_ids(p).x;}
+    let id=packed_ids&REG_INDIRECT_ID_MASK;
+    if (frame.preview_film.w>0.) {
+        pixels[uint(frame.preview_film.w)*count+i]=asuint(float(packed_ids>>16u));
+    }
     let perspective=frame.params.x*frame.params.y/(frame.params.y-z*(frame.params.y-frame.params.x));
     let metric=select((frame.camera_program.z&2u)!=0u,z/(1.-z),select(frame.flags.x>0.5,lerp(frame.params.x,frame.params.y,z),perspective));
     var normal=float3(0.);var velocity=float2(0.);

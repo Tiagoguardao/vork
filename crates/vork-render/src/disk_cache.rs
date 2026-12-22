@@ -988,6 +988,9 @@ impl<'a> StreamReader<'a> {
     }
 }
 
+#[doc(hidden)]
+pub use vork_slang::PersistenceFailure;
+
 /// Setup observes best-effort writes from all compiler and renderer worker threads.
 static ENTRY_WRITE_FAILURE: std::sync::OnceLock<fn(&Path, &str)> = std::sync::OnceLock::new();
 

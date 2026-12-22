@@ -10,6 +10,8 @@ lines = ['# Generated from scene.schema.json; do not edit.', 'from __future__ im
 pending = []
 
 def type_of(s, name):
+    if s is False:
+        return "Never"
     if not isinstance(s, dict):
         return 'Any'
     if '$ref' in s:
@@ -26,6 +28,11 @@ def type_of(s, name):
     if isinstance(t, list):
         return 'Union[' + ', '.join(type_of({**s, 'type': v}, name) for v in t) + ']'
     if t == 'object' or 'properties' in s:
+        # TypedDict on Python 3.11 cannot describe arbitrary named ports
+        # alongside fixed fields. The schema enforces required keys.
+        if 'properties' in s and isinstance(s.get('additionalProperties'), dict):
+            values = [*s['properties'].values(), s['additionalProperties']]
+            return 'dict[str, ' + type_of({'anyOf': values}, name+'Value') + ']'
         if 'properties' in s:
             pending.append((name, s))
             return repr(name)

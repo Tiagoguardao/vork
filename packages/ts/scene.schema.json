@@ -1014,6 +1014,15 @@
       ],
       "type": "object"
     },
+    "EmitterShape": {
+      "description": "Geometry of a finite point or spot emitter, as seen by the receiver.",
+      "enum": [
+        "outward_sphere",
+        "two_sided_sphere",
+        "receiver_facing_disk"
+      ],
+      "type": "string"
+    },
     "Factor": {
       "anyOf": [
         {
@@ -1683,6 +1692,24 @@
       "required": [
         "buffer",
         "message"
+      ],
+      "type": "object"
+    },
+    "Graph": {
+      "additionalProperties": false,
+      "properties": {
+        "nodes": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Operation"
+          },
+          "type": "object"
+        },
+        "surface": {
+          "$ref": "#/$defs/Surface"
+        }
+      },
+      "required": [
+        "surface"
       ],
       "type": "object"
     },
@@ -2421,82 +2448,185 @@
       "type": "string"
     },
     "Material": {
-      "additionalProperties": false,
-      "description": "A program instance. Its surface entry shades the assigned geometry.",
-      "properties": {
-        "double_sided": {
-          "default": true,
-          "type": "boolean",
-          "x-help": "bool; false culls back faces",
-          "x-help-path": "material.double_sided",
-          "x-source": "Blender renders both sides; imported glTF retains doubleSided"
-        },
-        "extinction_majorant": {
-          "description": "Upper bound on absorption plus scattering over all positions, shutter times and channels.",
-          "format": "float",
-          "type": [
-            "number",
-            "null"
-          ],
-          "x-help": "optional finite nonnegative extinction ceiling in inverse world metres; automatic when omitted",
-          "x-help-path": "material.extinction_majorant",
-          "x-source": "PBRT v4 extinction majorant"
-        },
-        "inputs": {
-          "additionalProperties": {
-            "$ref": "#/$defs/Input"
-          },
-          "default": {},
-          "type": "object",
-          "x-help": "{name: number|vector|bool|enum-token|{image}|{buffer}|{attribute}|{grid}|{aov}|{coverage}|{step}|{channel}|{geometry}}",
-          "x-help-extra": "material.inputs (transmission): transmission_depth 0 = sqrt(tint) per solid interface; thin sheets = full tint; positive-depth solids = Beer absorption\nmaterial.inputs (animation): numeric scalar/vector/colour inputs on surface/environment/compute/compositor/display programs use ordinary tracks; geometry_thin_walled is structural; an omitted animated program input has a zero blend baseline (author inputs for another baseline)\nmaterial.inputs (coat): coat_color tints the base and emission; coat_darkening reduces reflected base light\nmaterial.inputs (approximations): base_diffuse_roughness uses Lambert diffuse; std/path evaluates transmission scatter on static closed solids with positive transmission depth; raster approximates scattering with Beer-only transmission\nmaterial.inputs.subsurface: thick: radius \u00d7 radius_scale; thin: diffuse reflection/transmission split by scatter_anisotropy",
-          "x-help-path": "material.inputs",
-          "x-source": "OpenPBR Surface 1.1.1 defaults (spec table)"
-        },
-        "lightgroup": {
-          "description": "Source light group name for an emitting surface, hair or medium material on `std/path`.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "x-help": "string|null; [A-Za-z_][A-Za-z0-9_]* (not ungrouped); emitting surface/hair/medium materials; omit for lightgroup:ungrouped",
-          "x-help-path": "material.lightgroup",
-          "x-source": "Blender Object/World lightgroup"
-        },
-        "opacity": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Opacity"
+      "description": "A program instance or a local surface graph.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "double_sided": {
+              "default": true,
+              "type": "boolean",
+              "x-help": "bool; false culls back faces",
+              "x-help-path": "material.double_sided",
+              "x-source": "Blender renders both sides; imported glTF retains doubleSided"
             },
-            {
-              "type": "null"
+            "extinction_majorant": {
+              "description": "Upper bound on absorption plus scattering over all positions, shutter times and channels.",
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ],
+              "x-help": "optional finite nonnegative extinction ceiling in inverse world metres; automatic when omitted",
+              "x-help-path": "material.extinction_majorant",
+              "x-source": "PBRT v4 extinction majorant"
+            },
+            "graph": false,
+            "inputs": {
+              "additionalProperties": {
+                "$ref": "#/$defs/Input"
+              },
+              "default": {},
+              "type": "object",
+              "x-help": "{name: number|vector|bool|enum-token|{image}|{buffer}|{attribute}|{grid}|{aov}|{coverage}|{step}|{channel}|{geometry}}",
+              "x-help-extra": "material.inputs (transmission): transmission_depth 0 = sqrt(tint) per solid interface; thin sheets = full tint; positive-depth solids = Beer absorption\nmaterial.inputs (animation): numeric scalar/vector/colour inputs on surface/environment/compute/compositor/display programs use ordinary tracks; geometry_thin_walled is structural; an omitted animated program input has a zero blend baseline (author inputs for another baseline)\nmaterial.inputs (coat): coat_color tints the base and emission; coat_darkening reduces reflected base light\nmaterial.inputs (approximations): base_diffuse_roughness uses Lambert diffuse; std/path evaluates transmission scatter on static closed solids with positive transmission depth; raster approximates scattering with Beer-only transmission\nmaterial.inputs.subsurface: thick: radius \u00d7 radius_scale; thin: diffuse reflection/transmission split by scatter_anisotropy",
+              "x-help-path": "material.inputs",
+              "x-source": "OpenPBR Surface 1.1.1 defaults (spec table)"
+            },
+            "lightgroup": {
+              "description": "Source light group name for an emitting surface, hair or medium material on `std/path`.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-help": "string|null; [A-Za-z_][A-Za-z0-9_]* (not ungrouped); emitting surface/hair/medium materials; omit for lightgroup:ungrouped",
+              "x-help-path": "material.lightgroup",
+              "x-source": "Blender Object/World lightgroup"
+            },
+            "opacity": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Opacity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Meaning of geometry_opacity; the renderer owns its integration method.",
+              "x-help": "coverage|transmittance|null; null = coverage, transmittance for transmitting surfaces; coverage = occupied area fraction; transmittance = continuous attenuation by 1 - geometry_opacity; renderer chooses integration",
+              "x-help-path": "material.opacity",
+              "x-source": "vork surface presence semantics"
+            },
+            "pass_index": {
+              "description": "Discrete compositing index. Equal authored indices select materials together.",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ],
+              "x-help": "1..65535|null; material index, assigned in canonical address order when omitted",
+              "x-help-path": "material.pass_index",
+              "x-source": "Blender Material.pass_index"
+            },
+            "priority": {
+              "default": 0,
+              "description": "Highest priority owns an overlapping dielectric region. Equal priorities\nuse the most recently entered solid; simultaneous entries use solid order.",
+              "format": "int32",
+              "type": "integer",
+              "x-help": "integer; highest owns overlapping solid media; equal priorities: last entered wins, simultaneous entries: later solid order wins; lower-priority boundaries change membership only",
+              "x-help-path": "material.priority",
+              "x-source": "vork (dielectric medium ownership)"
+            },
+            "program": {
+              "$ref": "#/$defs/NameOr2",
+              "default": "std/openpbr",
+              "x-help": "program-name|inline program|<library>/<module>; std/openpbr, std/hair (curves only), or custom",
+              "x-help-extra": "program.surface emission: authoritative radiance for hits and light samples; lit output is authored shading\nprogram.surface: Closure|Blend|Hair surface(ShadingContext,Inputs); Hair needs curves",
+              "x-help-path": "material.program",
+              "x-source": "vork (explicit contract/technique choice)"
             }
+          },
+          "required": [],
+          "title": "ProgramMaterial",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "double_sided": {
+              "default": true,
+              "type": "boolean",
+              "x-help": "bool; false culls back faces",
+              "x-help-path": "material.double_sided",
+              "x-source": "Blender renders both sides; imported glTF retains doubleSided"
+            },
+            "extinction_majorant": {
+              "description": "Upper bound on absorption plus scattering over all positions, shutter times and channels.",
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ],
+              "x-help": "optional finite nonnegative extinction ceiling in inverse world metres; automatic when omitted",
+              "x-help-path": "material.extinction_majorant",
+              "x-source": "PBRT v4 extinction majorant"
+            },
+            "graph": {
+              "$ref": "#/$defs/Graph",
+              "x-help": "{nodes,surface}; excludes program and inputs",
+              "x-help-path": "material.graph",
+              "x-source": "vork"
+            },
+            "inputs": false,
+            "lightgroup": {
+              "description": "Source light group name for an emitting surface, hair or medium material on `std/path`.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-help": "string|null; [A-Za-z_][A-Za-z0-9_]* (not ungrouped); emitting surface/hair/medium materials; omit for lightgroup:ungrouped",
+              "x-help-path": "material.lightgroup",
+              "x-source": "Blender Object/World lightgroup"
+            },
+            "opacity": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Opacity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Meaning of geometry_opacity; the renderer owns its integration method.",
+              "x-help": "coverage|transmittance|null; null = coverage, transmittance for transmitting surfaces; coverage = occupied area fraction; transmittance = continuous attenuation by 1 - geometry_opacity; renderer chooses integration",
+              "x-help-path": "material.opacity",
+              "x-source": "vork surface presence semantics"
+            },
+            "pass_index": {
+              "description": "Discrete compositing index. Equal authored indices select materials together.",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ],
+              "x-help": "1..65535|null; material index, assigned in canonical address order when omitted",
+              "x-help-path": "material.pass_index",
+              "x-source": "Blender Material.pass_index"
+            },
+            "priority": {
+              "default": 0,
+              "description": "Highest priority owns an overlapping dielectric region. Equal priorities\nuse the most recently entered solid; simultaneous entries use solid order.",
+              "format": "int32",
+              "type": "integer",
+              "x-help": "integer; highest owns overlapping solid media; equal priorities: last entered wins, simultaneous entries: later solid order wins; lower-priority boundaries change membership only",
+              "x-help-path": "material.priority",
+              "x-source": "vork (dielectric medium ownership)"
+            },
+            "program": false
+          },
+          "required": [
+            "graph"
           ],
-          "default": null,
-          "description": "Meaning of geometry_opacity; the renderer owns its integration method.",
-          "x-help": "coverage|transmittance|null; null = coverage, transmittance for transmitting surfaces; coverage = occupied area fraction; transmittance = continuous attenuation by 1 - geometry_opacity; renderer chooses integration",
-          "x-help-path": "material.opacity",
-          "x-source": "vork surface presence semantics"
-        },
-        "priority": {
-          "default": 0,
-          "description": "Highest priority owns an overlapping dielectric region. Equal priorities\nuse the most recently entered solid; simultaneous entries use solid order.",
-          "format": "int32",
-          "type": "integer",
-          "x-help": "integer; highest owns overlapping solid media; equal priorities: last entered wins, simultaneous entries: later solid order wins; lower-priority boundaries change membership only",
-          "x-help-path": "material.priority",
-          "x-source": "vork (dielectric medium ownership)"
-        },
-        "program": {
-          "$ref": "#/$defs/NameOr2",
-          "default": "std/openpbr",
-          "x-help": "program-name|inline program|<library>/<module>; std/openpbr, std/hair (curves only), or custom",
-          "x-help-extra": "program.surface emission: authoritative radiance for hits and light samples; lit output is authored shading\nprogram.surface: Closure|Blend|Hair surface(ShadingContext,Inputs); Hair needs curves",
-          "x-help-path": "material.program",
-          "x-source": "vork (explicit contract/technique choice)"
+          "title": "GraphMaterial",
+          "type": "object"
         }
-      },
-      "type": "object",
+      ],
       "x-help-extra": "material (glTF import): mapped to OpenPBR; coat_ior 1.5; occlusion affects indirect only"
     },
     "MaterialPaint": {
@@ -2557,6 +2687,45 @@
         "linear_mipmap_nearest",
         "nearest_mipmap_linear",
         "linear_mipmap_linear"
+      ],
+      "type": "string"
+    },
+    "Mist": {
+      "additionalProperties": false,
+      "properties": {
+        "depth": {
+          "default": 25.0,
+          "format": "float",
+          "minimum": 0,
+          "type": "number",
+          "x-help": "distance in metres from clear to full mist, zero for a step",
+          "x-help-path": "render.mist.depth",
+          "x-source": "Blender WorldMistSettings.depth"
+        },
+        "falloff": {
+          "$ref": "#/$defs/MistFalloff",
+          "default": "quadratic",
+          "x-help": "quadratic | linear | inverse_quadratic",
+          "x-help-path": "render.mist.falloff",
+          "x-source": "Blender WorldMistSettings.falloff"
+        },
+        "start": {
+          "default": 5.0,
+          "format": "float",
+          "minimum": 0,
+          "type": "number",
+          "x-help": "nonnegative distance in metres where mist starts",
+          "x-help-path": "render.mist.start",
+          "x-source": "Blender WorldMistSettings.start"
+        }
+      },
+      "type": "object"
+    },
+    "MistFalloff": {
+      "enum": [
+        "quadratic",
+        "linear",
+        "inverse_quadratic"
       ],
       "type": "string"
     },
@@ -4154,6 +4323,19 @@
               "x-help-path": "node.composition",
               "x-source": "END-STATE-API \u00a77"
             },
+            "emitter_shape": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EmitterShape"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "x-help": "outward_sphere|two_sided_sphere|receiver_facing_disk; finite point and spot emitters; omitted uses profile default",
+              "x-help-path": "light.emitter_shape",
+              "x-source": "vork finite local light geometry"
+            },
             "energy": {
               "format": "float",
               "type": [
@@ -4175,6 +4357,28 @@
               "x-help": "object|null; free-form JSON for tools, such as their own IDs; rendering ignores it; read back with ask field nodes.NAME.extras; a session open that changes only extras keeps the installation (reuse: reused)",
               "x-help-path": "node.extras",
               "x-source": "glTF 2.0 extras"
+            },
+            "face_image": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/NameOr4"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Scene-linear RGB filter across a rectangle emitter.",
+              "x-help": "image-name|inline image|null; still image file filtering rectangle emission in scene-linear RGB",
+              "x-help-path": "light.face_image",
+              "x-source": "USD Lux RectLight texture:file"
+            },
+            "falloff_smooth": {
+              "default": 0.0,
+              "format": "float",
+              "type": "number",
+              "x-help": "nonnegative squared scene distance; local emission scales by d\u00b2/(d\u00b2+falloff_smooth) at sampled distance d",
+              "x-help-path": "light.falloff_smooth",
+              "x-source": "Blender Light Falloff Smooth"
             },
             "filter": {
               "description": "2D canvas only: CSS filter functions over the node's picture, in order.\nThe blur length is the Gaussian standard deviation before transforms.",
@@ -5656,6 +5860,20 @@
       ],
       "type": "string"
     },
+    "Operation": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Port"
+      },
+      "properties": {
+        "op": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "type": "object"
+    },
     "OutputDestination": {
       "additionalProperties": false,
       "description": "A render-call destination. Raw destinations bypass the view and have no default display.",
@@ -5754,6 +5972,33 @@
           "const": "disc",
           "description": "An open circular sheet through the point, facing its unit NORMAL.",
           "type": "string"
+        }
+      ]
+    },
+    "Port": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Wire"
+        },
+        {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "format": "float",
+                "type": "number"
+              },
+              {
+                "$ref": "#/$defs/Stop"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        {
+          "$ref": "#/$defs/Input"
         }
       ]
     },
@@ -6222,6 +6467,17 @@
           "x-help": "number|rational string; positive output frames/second",
           "x-help-path": "render.fps",
           "x-source": "Blender 5.2.1 RenderSettings.fps"
+        },
+        "mist": {
+          "$ref": "#/$defs/Mist",
+          "default": {
+            "depth": 25.0,
+            "falloff": "quadratic",
+            "start": 5.0
+          },
+          "x-help": "distance mask settings for the std/path mist EXR pass",
+          "x-help-path": "render.mist",
+          "x-source": "Blender WorldMistSettings"
         },
         "motion_blur": {
           "anyOf": [
@@ -6892,6 +7148,23 @@
       ],
       "type": "object"
     },
+    "Stop": {
+      "anyOf": [
+        {
+          "format": "float",
+          "type": "number"
+        },
+        {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        }
+      ]
+    },
     "SubdivisionSurface": {
       "additionalProperties": false,
       "properties": {
@@ -6927,6 +7200,16 @@
         "simple"
       ],
       "type": "string"
+    },
+    "Surface": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Wire"
+        },
+        {
+          "$ref": "#/$defs/Operation"
+        }
+      ]
     },
     "TabSize": {
       "anyOf": [
@@ -7286,6 +7569,18 @@
       ],
       "type": "string"
     },
+    "Wire": {
+      "additionalProperties": false,
+      "properties": {
+        "node": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "node"
+      ],
+      "type": "object"
+    },
     "WordBreak": {
       "description": "CSS `word-break`.",
       "enum": [
@@ -7316,7 +7611,7 @@
       "type": "string"
     }
   },
-  "$id": "https://raw.githubusercontent.com/voyager-so/vork/v0.9.4/packages/ts/scene.schema.json",
+  "$id": "https://raw.githubusercontent.com/voyager-so/vork/v0.9.5/packages/ts/scene.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
@@ -7450,6 +7745,11 @@
         "cryptomatte_levels": 6,
         "duration": "125/12",
         "fps": 24,
+        "mist": {
+          "depth": 25.0,
+          "falloff": "quadratic",
+          "start": 5.0
+        },
         "motion_blur": null,
         "resolution": [
           1920,

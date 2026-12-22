@@ -131,7 +131,7 @@ fn source(
         mask=0u; rows=mat3x4<f32>(vec4(s,0.,0.,0.),vec4(0.,s,0.,0.),vec4(0.,0.,s,0.));
     }}
     if(mapping[i].y!=0u && (mask & {diffuse}u)!=0u) {{ mask=mask | {occluder}u; }}
-    if(mapping[i].w!=0u && (mask & {shadow}u)!=0u) {{mask=mask | {solid}u;}}
+    if((mask & mapping[i].w)!=0u) {{mask=mask | {solid}u;}}
     // Private walk hierarchies replace the surviving visibility bits with an owner mask.
     let owner_mask=(mapping[i].z >> 8u) & 255u;
     if(mask!=0u && owner_mask!=0u) {{mask=owner_mask;}}
@@ -141,7 +141,6 @@ fn source(
         finite_checks = crate::compute::FINITE_WGSL,
         masked_scale_bits = MASKED_PLACEHOLDER_SCALE.to_bits(),
         force_hidden = FORCE_HIDDEN_MASK,
-        shadow=constants::RAY_SHADOW,
         solid=constants::RAY_SHADOW_SOLID,
         diffuse = constants::RAY_DIFFUSE,
         occluder = constants::RAY_GI_OCCLUDER,
@@ -164,6 +163,7 @@ fn source(
 /// Hardware overrides travel with each placed instance of a shared BLAS.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct InstanceOptions {
+    pub path_boundary: bool,
     pub disable_culling: bool,
     pub force_non_opaque: bool,
 }
@@ -233,7 +233,11 @@ impl Placement {
             bytes.extend_from_slice(template);
             Self::set_instance(&mut bytes[start..], layout, *object, flags_for_instance);
             // Software field bounds keep an identity but never become triangle hits.
-            mapping.push([*object, u32::from(*opaque), *visibility_mask, u32::from(*shadow_solid)]);
+            // Path resolves skipped interfaces even on objects invisible to shadow rays.
+            // Raster containment only considers shadow-visible absorbing solids.
+            let solid_mask = if flags_for_instance.path_boundary { 255 }
+                else if *shadow_solid { constants::RAY_SHADOW } else { 0 };
+            mapping.push([*object, u32::from(*opaque), *visibility_mask, solid_mask]);
         }
         let layout = abi.context("empty native TLAS placement")?;
         let buffer = init(
@@ -412,10 +416,10 @@ mod tests {
             &r.device,
             "packing map",
             bytemuck::cast_slice(&[
-                [0u32, 1, 255, 0],
+                [0u32, 1, 255, 255],
                 [1, 1, 0x8001, 0],
-                [2, 1, 1, 0],
-                [0, 1, 0, 0],
+                [2, 1, 1, 255],
+                [0, 1, 0, 255],
                 [0, 0, 0x8001, 0],
                 [1, 1, 255 | FORCE_HIDDEN_MASK, 0],
                 [2, 1, 255 | FORCE_HIDDEN_MASK, 0],
@@ -487,7 +491,7 @@ mod tests {
                 }
                 let index = i * words as usize + mask as usize;
                 let visibility = if i == 0 {
-                    visible.metadata[1] | constants::RAY_GI_OCCLUDER
+                    visible.metadata[1] | constants::RAY_GI_OCCLUDER | constants::RAY_SHADOW_SOLID
                 } else if i == 4 {
                     0x80
                 } else if i == 5 {

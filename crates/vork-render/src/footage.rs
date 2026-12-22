@@ -19,17 +19,7 @@ pub fn has_sequence_frame(path: &Path) -> bool {
     is_sequence(path) && sequence_matches(path).is_ok_and(|frames| !frames.is_empty())
 }
 
-pub(crate) fn is_sequence(path:&Path)->bool {
-    path.file_name().and_then(|n|n.to_str()).is_some_and(|name| {
-        name.match_indices('%').any(|(at,_)| {
-            let tail=&name[at+1..];
-            tail.starts_with('d') || tail.strip_prefix('0').is_some_and(|digits| {
-                let count=digits.bytes().take_while(u8::is_ascii_digit).count();
-                count>0 && digits[count..].starts_with('d')
-            })
-        })
-    })
-}
+pub(crate) use vork_scene::v2::is_sequence_path as is_sequence;
 
 pub enum Source {
     Sequence { files:Vec<PathBuf>, fps:Option<vork_time::Time>, inputs: crate::asset_revision::SourceFiles },
@@ -893,9 +883,11 @@ impl Video {
             // Slice boundaries change zscale's reconstruction of subsampled chroma.
             // Use one whole-picture reconstruction; the following RGB filters can tile.
             let mut filter = String::from("zscale=t=linear:npl=100:threads=1");
+            // Approximate gamma applies the HLG display power per channel instead of to scene luma.
+            if self.transfer == "arib-std-b67" { filter.push_str(":agamma=0"); }
             if self.primaries.is_empty() || self.primaries == "unknown" { filter.push_str(":pin=2020"); }
             if self.matrix_unspecified { filter.push_str(":min=2020_ncl"); }
-            filter.push_str(",format=gbrapf32le,zscale=p=709,tonemap=clip,zscale=t=iec61966-2-1:m=gbr:r=full");
+            filter.push_str(",format=gbrapf32le,zscale=p=709,tonemap=clip:desat=0,zscale=t=iec61966-2-1:m=gbr:r=full");
             if let Some(round) = canvas_filter {
                 filter.push(',');
                 filter.push_str(round);
@@ -1086,7 +1078,10 @@ mod tests {
                 .find(|path| path.is_file()).with_context(|| format!("find {name}"))?.canonicalize().map_err(Into::into)
         };
         std::os::unix::fs::symlink(tool("ffprobe")?, dir.path().join("ffprobe"))?;
-        ensure!(Command::new(std::env::current_exe()?).args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+        // Exercise a source installation without the packaged tools.
+        let executable = dir.path().join("reader-test");
+        std::fs::copy(std::env::current_exe()?, &executable)?;
+        ensure!(Command::new(executable).args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
             .env(CHILD, dir.path()).env("PATH", dir.path()).env("VORK_TEST_RESTORE_FFMPEG", tool("ffmpeg")?).status()?.success(), "open without ffmpeg");
         Ok(())
     }
@@ -1099,11 +1094,11 @@ mod tests {
 
         // A reporting probe uses the decoder's natural output. When an older
         // FFprobe omits the aperture, retain the 64x48 stream size it reported.
-        let probe = Command::new("ffprobe").args(["-v", "error", "-select_streams", "v:0",
+        let probe = vork_media::tool_command("ffprobe").args(["-v", "error", "-select_streams", "v:0",
             "-show_entries", "stream_side_data=side_data_type", "-of", "json"]).arg(&path).output()?;
         ensure!(probe.status.success(), "read fixture side data");
         let reported = String::from_utf8(probe.stdout)?.contains("Frame Cropping");
-        let mut reference = Command::new("ffmpeg");
+        let mut reference = vork_media::tool_command("ffmpeg");
         reference.args(["-v", "error", "-i"]).arg(&path);
         if !reported { reference.args(["-s:v", "64x48"]); }
         let reference = reference.args(["-map", "0:v:0", "-frames:v", "1", "-pix_fmt", "rgba64le", "-f", "rawvideo", "-"]).output()?;
@@ -1119,6 +1114,9 @@ mod tests {
             n if n == 64*48*8 => (64, 48),
             n => anyhow::bail!("unexpected clean aperture reference of {n} bytes"),
         };
+        if cfg!(target_os = "linux") && std::env::current_exe()?.parent().unwrap().join("vork-media").is_dir() {
+            assert_eq!(extent, (56, 42), "packaged MOV decoder must honor clap");
+        }
         let scene = vork_scene::Scene::from_json(&serde_json::to_vec(&serde_json::json!({
             "version":2, "composition":{"space":"2d"}, "nodes":[], "images":{"plate":{"file":"aperture.mov"}}
         }))?)?;

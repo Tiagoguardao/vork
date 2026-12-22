@@ -128,6 +128,12 @@ pub(super) fn full_schema() -> schemars::Schema {
             {"title":title_b,"required":[b],"properties":{b:pb,a:{"type":"null"}}}
         ]);
     }
+    // Omission selects the default program. Explicit null is invalid even
+    // for the inactive binding, matching AuthoredMaterial's presence checks.
+    defs["Material"]["oneOf"] = serde_json::json!([
+        {"title":"ProgramMaterial","properties":{"graph":false}},
+        {"title":"GraphMaterial","required":["graph"],"properties":{"program":false,"inputs":false}}
+    ]);
     // Dense storage is the third buffer source; optional inline cells seed it.
     for branch in defs["Buffer"]["oneOf"].as_array_mut().unwrap() {
         branch["properties"]["dims"]=serde_json::json!({"type":"null"});
@@ -953,7 +959,7 @@ The same naming rule applies to camera.json and timings.json.
 A --frame-start/--frame-end range of a directory or EXR sequence (a chunk) puts FIRST-LAST
 where the frame number goes: OUT/000100-000149.meta.json, shot_000100-000149.exr.meta.json."#));
     let setup_timeout_seconds = vork_limits::SETUP_STAGE_TIMEOUT.as_secs();
-    let public_limits = format!(r#"Setup allows {setup_timeout_seconds} seconds per required stage and for default GPU shader warmup. Use `vork setup --all` for warmup without a time limit.
+    let public_limits = format!(r#"Setup allows {setup_timeout_seconds} seconds per required stage and for default GPU shader warmup. Exhaustive and CPU setup allow up to 90 minutes per shader warmup stage.
 Scene JSON allows up to {MAX_JSON_DEPTH} nested arrays and objects, supporting node hierarchies {MAX_NODE_DEPTH} levels deep.
 `--set samples=N` accepts {MIN_RENDER_SAMPLES} to {MAX_RENDER_SAMPLES} camera samples.
 Audio windows allow up to {MAX_AUDIO_WINDOW_SECONDS} seconds. Spectrum queries accept power-of-two windows of {MIN_SPECTRUM_SAMPLES} to {MAX_SPECTRUM_SAMPLES} samples.

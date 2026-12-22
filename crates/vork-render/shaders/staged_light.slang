@@ -13,7 +13,8 @@ bool path_event_hemisphere(Closure c,uint event,float3 direction,float3 face,flo
     if(event==REG_RAY_TRANSMISSION) {return dot(face,direction)<0. && dot(smooth,direction)<0.;}
     return (event==REG_RAY_DIFFUSE && c.geometry_thin_walled) || dot(smooth,direction)>0.;
 }
-float3 analytic_mis_response(Closure c, float3 view, float3 direction, float3 geometric, uint contribution, float light_pdf, TransportPreparation prepared) {
+float3 analytic_mis_response(Closure c, float3 view, float3 direction, float3 geometric, uint contribution, float light_pdf, TransportPreparation prepared, out float3 diffuse, out float3 glossy, out float3 transmission) {
+    diffuse=glossy=transmission=float3(0.);
     var value=float3(0.);
     // A constant event mask lets the BSDF omit the other lobes' value and PDF.
     [ForceUnroll] for (var i=0u;i<3u;i++) {
@@ -24,9 +25,18 @@ float3 analytic_mis_response(Closure c, float3 view, float3 direction, float3 ge
         let response=transport_eval_and_pdf_mask(c,view,direction,event,prepared,light_pdf>0.,pdf);
         if (!any(response!=float3(0.))) {continue;}
         let weight=light_pdf>0. ? mis_power(light_pdf,pdf) : 1.;
-        value+=response*weight;
+        let weighted=response*weight;
+        value+=weighted;
+        if (i==0u) diffuse=weighted;
+        else if (i==1u) glossy=weighted;
+        else transmission=weighted;
     }
     return value;
+}
+
+float3 analytic_mis_response(Closure c, float3 view, float3 direction, float3 geometric, uint contribution, float light_pdf, TransportPreparation prepared) {
+    float3 diffuse,glossy,transmission;
+    return analytic_mis_response(c,view,direction,geometric,contribution,light_pdf,prepared,diffuse,glossy,transmission);
 }
 
 // Both strategies use the same joint event / solid-angle measure. Scaling by

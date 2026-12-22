@@ -16,7 +16,7 @@ from build_receipt import read_build_receipt
 from package_native import dependency_manifests, signed_dependencies, verify_native_executables
 from release_platforms import PLATFORMS, WINDOWS, archive_name, compact_name, sha256_file
 from shader_bundle import package_release_shaders, verify_archive_seeds
-from release_inventory import OIDN, copy_selected, copy_slang, verify_slang
+from release_inventory import LINUX_MEDIA, OIDN, copy_selected, copy_slang, verify_slang
 from release_payload import stage_archive_payload
 from runtime_platform import check_runtime_platform, macos_manifest
 from vdb_dist import stage_take_io
@@ -124,6 +124,9 @@ with tempfile.TemporaryDirectory(dir=a.output) as tmp:
         if required and receipt['native_footage_reader'] != required:
             p.error(f'Linux distribution requires a {required} build receipt')
         shutil.copy2(build_receipt, stage / build_receipt.name)
+        copy_selected(a.binary.resolve().parent / 'vork-media', stage / 'vork-media', LINUX_MEDIA)
+    if a.platform == 'darwin-arm64':
+        shutil.copytree(a.binary.resolve().parent / 'vork-media', stage / 'vork-media')
     adapter_name = 'vork-slang-filesystem.exe' if windows else 'vork-slang-filesystem'
     adapter = a.binary.resolve().parent / adapter_name
     if not adapter.is_file():

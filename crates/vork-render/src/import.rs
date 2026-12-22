@@ -1430,7 +1430,7 @@ impl GeometryUpload<'_> {
                     local.flat_normals()?;
                     (local.vertices,local.indices,local.attributes)
                 } else {(vertices,indices,bound_attributes)};
-                let deform = if self.animated
+                let mut deform = if self.animated
                     || node.skin().is_some()
                     || prim.morph_targets().len() > 0
                 {
@@ -1523,6 +1523,10 @@ impl GeometryUpload<'_> {
                     None
                 };
                 let vertex_transform = if shared { Mat4::IDENTITY } else { transform };
+                if vertex_transform != Mat4::IDENTITY && simulated_visual.is_none()
+                    && let Some(binding) = &mut deform {
+                    binding.diagnostic_primitive = Some(prim.index());
+                }
                 let normal = crate::inverse_or_identity(vertex_transform).transpose();
                 let mut bounds = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
                 let vertex_ids = if simulated_visual.is_some() {

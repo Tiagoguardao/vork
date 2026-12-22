@@ -667,6 +667,9 @@ pub(super) struct Influence {
 }
 #[derive(Clone)]
 pub(super) struct Deform {
+    // Temporary source coordinates for install diagnostics when glTF bakes a placement.
+    pub diagnostic_primitive: Option<usize>,
+    pub diagnostic_positions: Option<Arc<Vec<[f32; 3]>>>,
     pub cpu: Option<Arc<crate::subdivision::CpuDeform>>,
     pub native: Option<Arc<crate::geometry::NativeDeform>>,
     pub job: usize,

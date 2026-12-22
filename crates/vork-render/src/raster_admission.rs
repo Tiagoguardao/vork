@@ -137,23 +137,23 @@ pub(crate) fn authored(scene: &mut Scene) -> Result<()> {
         if approximate_path_looks { warn("curved propagation", &object, "drawn with straight rays"); }
         else { unsupported.add("curved propagation", object); }
     }
-    let mut feature = |feature, object: Placement, fallback| {
-        if approximate_path_looks { warn_node(feature, &object, fallback); }
+    let mut feature = |feature, object: Placement, fallback: Option<&'static str>| {
+        if let Some(message) = fallback.filter(|_| approximate_path_looks) { warn_node(feature, &object, message); }
         else { unsupported.add(feature, object.label()); }
     };
     fn visit(nodes: &mut [Node], geometry: &BTreeMap<String, vork_scene::v2::Geometry>,
         materials: &BTreeMap<String, vork_scene::v2::Material>, parent: &str, parent_address: &str, approximate_path_looks: bool,
         origins: &BTreeMap<String, Vec<String>>,
-        feature: &mut impl FnMut(&'static str, Placement, &'static str)) {
+        feature: &mut impl FnMut(&'static str, Placement, Option<&'static str>)) {
         for (index, node) in nodes.iter_mut().enumerate() {
             let address = node_address(parent_address, index);
             let label = Placement::new(parent, address.clone(), node, origins);
             if node.is_holdout {
-                feature("holdouts", label.clone(), "drawn as ordinary geometry");
+                feature("holdouts", label.clone(), Some("drawn as ordinary geometry"));
                 if approximate_path_looks { node.is_holdout = false; }
             }
             if node.is_shadow_catcher {
-                feature("shadow catchers", label.clone(), "drawn as ordinary geometry");
+                feature("shadow catchers", label.clone(), Some("drawn as ordinary geometry"));
                 if approximate_path_looks { node.is_shadow_catcher = false; }
             }
             match &node.kind {
@@ -163,21 +163,27 @@ pub(crate) fn authored(scene: &mut Scene) -> Result<()> {
                     } else {
                         "drawn as low-poly ellipsoids without Gaussian opacity or falloff"
                     };
-                    feature("Gaussian splats", label, fallback);
+                    feature("Gaussian splats", label, Some(fallback));
                 }
                 NodeKind::Light {shape: vork_scene::LightShape::Environment, medium: Some(_), ..} =>
-                    feature("participating media", label, "omitted"),
-                NodeKind::Light {shape, image: Some(_), ..} if !matches!(shape, vork_scene::LightShape::Environment) =>
-                    feature("image or IES lights", label, "drawn with analytic lighting"),
+                    feature("participating media", label, Some("omitted")),
+                NodeKind::Light {shape, image, face_image, ..} if !matches!(shape, vork_scene::LightShape::Environment) => {
+                    if face_image.is_some() {
+                        feature("rectangle face images", label.clone(), None);
+                    }
+                    if image.is_some() {
+                        feature("image or IES lights", label, Some("drawn with analytic lighting"));
+                    }
+                }
                 NodeKind::Mesh {geometry: name, materials: slots, ..} => {
                     let g = &geometry[name];
                     if matches!(g.topology, vork_scene::v2::Topology::Volume) {
-                        feature("participating media", label.clone(), "omitted");
+                        feature("participating media", label.clone(), Some("omitted"));
                     }
                     // Previs reports both stock and custom hair from resolved bindings.
                     if !approximate_path_looks && install::native_material_slots(g).into_iter().any(|slot|
                         slots.get(slot).is_some_and(|m| materials[m].program == "std/hair")) {
-                        feature("physical hair", label, "drawn as lit curves");
+                        feature("physical hair", label, Some("drawn as lit curves"));
                     }
                 }
                 _ => {}

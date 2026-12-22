@@ -49,6 +49,11 @@ pub fn configure(decoder: &mut cc::Build) -> Option<String> {
             Some(major)
         }
         Ok("linux") => {
+            println!("cargo:rerun-if-env-changed=VORK_LINUX_DIST_AV_HEADERS");
+            if let Some(include) = std::env::var_os("VORK_LINUX_DIST_AV_HEADERS") {
+                decoder.include(include).define("VORK_DIST_AVFORMAT_MAJOR", "63");
+                return Some("63".into());
+            }
             let av = pkg_config::Config::new().range_version("60".."61")
                 .cargo_metadata(false).probe("libavformat").ok()?;
             decoder.includes(av.include_paths);

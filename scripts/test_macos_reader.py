@@ -44,15 +44,16 @@ class MacReaderTests(unittest.TestCase):
 #define VORK_LOCAL_AV_LIBDIR "/custom/lib"
 static int seen;
 static void *dlopen(const char *path, int flags) {
-    if (strcmp(path, "/custom/lib/libavformat.63.dylib") != 0) return NULL;
-    seen++;
+    if (strcmp(path, "/custom/lib/libavformat.63.dylib") == 0) seen = 1;
+    if (strcmp(path, "@executable_path/vork-media/libavformat.63.dylib") == 0) seen = 2;
+    if (!seen) return NULL;
     return &seen;
 }
 #include "avformat_library.h"
 int main(void) { open_avformat(); return seen != EXPECTED; }
 ''')
             include = ROOT / "crates/vork-media/native"
-            for flags in [["-DEXPECTED=1"], ["-DEXPECTED=0", "-DVORK_DIST_AVFORMAT_MAJOR=63"]]:
+            for flags in [["-DEXPECTED=1"], ["-DEXPECTED=2", "-DVORK_DIST_AVFORMAT_MAJOR=63"]]:
                 exe = root / "loader"
                 subprocess.run(["cc", "-Werror", "-D__APPLE__", "-I", include, *flags, test, "-o", exe], check=True)
                 subprocess.run([exe], check=True)

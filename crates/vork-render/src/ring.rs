@@ -55,12 +55,21 @@ enum Sink {
     FloatDepth,
     FloatNormal,
     FloatMotion,
+    Vector,
     Aov,
     LightGroups,
     Cryptomatte,
     LightingLayers,
     Variance,
     DenoiseGuides,
+    NormalPass,
+    Uv,
+    Ao,
+    MaterialIndex,
+    SampleCount,
+    Mist,
+    LobeColors,
+    PositionPass,
     ExtraGuides,
 }
 impl Sink {
@@ -72,6 +81,14 @@ impl Sink {
             Self::LightingLayers => outputs.path_passes.lighting,
             Self::Variance => outputs.path_passes.variance,
             Self::DenoiseGuides => outputs.path_passes.denoise_guides,
+            Self::LobeColors => outputs.path_passes.lobe_colors,
+            Self::MaterialIndex => outputs.path_passes.material_index,
+            Self::SampleCount => outputs.path_passes.sample_count,
+            Self::Mist => outputs.path_passes.mist,
+            Self::Ao => outputs.path_passes.ao,
+            Self::Uv => outputs.path_passes.uv,
+            Self::NormalPass => outputs.path_passes.world_normal,
+            Self::PositionPass => outputs.path_passes.position,
             Self::ExtraGuides => outputs.path_passes.extra_guides,
             Self::Color => outputs.color,
             Self::Color16 => outputs.color16,
@@ -83,12 +100,14 @@ impl Sink {
             Self::FloatDepth => outputs.float.depth,
             Self::FloatNormal => outputs.float.normals,
             Self::FloatMotion => outputs.float.motion,
+            Self::Vector => outputs.path_passes.vector,
         }
     }
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct OutputPlaneLayout {
     pub total: u32,
+    pub aov_base: u32,
     pub catcher_base: u32,
     pub noisy_base: Option<u32>,
     pub light_group_base: Option<u32>,
@@ -100,6 +119,14 @@ pub(crate) struct OutputPlaneLayout {
     pub lighting_base: Option<u32>,
     pub variance_base: Option<u32>,
     pub denoise_guides_base: Option<u32>,
+    pub lobe_colors_base: Option<u32>,
+    pub material_index_base: Option<u32>,
+    pub sample_count_base: Option<u32>,
+    pub mist_base: Option<u32>,
+    pub ao_base: Option<u32>,
+    pub uv_base: Option<u32>,
+    pub world_normal_base: Option<u32>,
+    pub position_base: Option<u32>,
     pub extra_guides_base: Option<u32>,
     pub display_base: Option<u32>,
 }
@@ -116,7 +143,7 @@ impl Entry {
     ) -> Self {
         use crate::constants::*;
         let planes = if float {
-            FLOAT_OUTPUT_PLANES
+            layout.aov_base
         } else {
             PACKED_OUTPUT_PLANES
         };
@@ -191,7 +218,8 @@ impl Entry {
                     p if (FLOAT_COLOR_PLANE..FLOAT_DEPTH_PLANE).contains(&p) => Sink::FloatColor,
                     FLOAT_DEPTH_PLANE => Sink::FloatDepth,
                     p if (FLOAT_NORMAL_PLANE..FLOAT_MOTION_PLANE).contains(&p) => Sink::FloatNormal,
-                    _ => Sink::FloatMotion,
+                    p if p < FLOAT_OUTPUT_PLANES as usize => Sink::FloatMotion,
+                    _ => Sink::Vector,
                 },
             })
             .chain(noisy_copies)
@@ -200,6 +228,14 @@ impl Entry {
             .chain(lighting_copies)
             .chain(variance_copies)
             .chain(denoise_guide_copies)
+            .chain(layout.world_normal_base.map(|base| Copy { source: pixels.clone(), offset: u64::from(base) * plane_bytes, size: 3 * plane_bytes, sink: Sink::NormalPass }))
+            .chain(layout.lobe_colors_base.map(|base| Copy { source: pixels.clone(), offset: u64::from(base) * plane_bytes, size: 9 * plane_bytes, sink: Sink::LobeColors }))
+            .chain(layout.material_index_base.map(|base| Copy { source: pixels.clone(), offset: u64::from(base) * plane_bytes, size: plane_bytes, sink: Sink::MaterialIndex }))
+            .chain(layout.sample_count_base.map(|base| Copy { source: pixels.clone(), offset: u64::from(base) * plane_bytes, size: plane_bytes, sink: Sink::SampleCount }))
+            .chain(layout.mist_base.map(|base| Copy { source: pixels.clone(), offset: u64::from(base) * plane_bytes, size: plane_bytes, sink: Sink::Mist }))
+            .chain(layout.ao_base.map(|base| Copy { source: pixels.clone(), offset: u64::from(base) * plane_bytes, size: 3 * plane_bytes, sink: Sink::Ao }))
+            .chain(layout.uv_base.map(|base| Copy { source: pixels.clone(), offset: u64::from(base) * plane_bytes, size: 3 * plane_bytes, sink: Sink::Uv }))
+            .chain(layout.position_base.map(|base| Copy { source: pixels.clone(), offset: u64::from(base) * plane_bytes, size: 3 * plane_bytes, sink: Sink::PositionPass }))
             .chain(extra_guide_copies)
             .chain(layout.display_base.map(|base| Copy {
                 source: pixels.clone(),

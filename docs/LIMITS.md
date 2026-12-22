@@ -9,7 +9,7 @@ measurements name their earlier revisions because they were not rerun at that ti
 ## Fixed scene and output limits
 
 <!-- generated-limits:start -->
-Setup allows 300 seconds per required stage and for default GPU shader warmup. Use `vork setup --all` for warmup without a time limit.
+Setup allows 300 seconds per required stage and for default GPU shader warmup. Exhaustive and CPU setup allow up to 90 minutes per shader warmup stage.
 Scene JSON allows up to 2127 nested arrays and objects, supporting node hierarchies 1000 levels deep.
 `--set samples=N` accepts 1 to 4096 camera samples.
 Audio windows allow up to 3600 seconds. Spectrum queries accept power-of-two windows of 4 to 65536 samples.

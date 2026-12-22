@@ -122,10 +122,21 @@ uint output_light_group_offset() {
 uint output_medium_coverage_offset() {
     return output_light_group_offset() + 3u * light_group_count();
 }
+uint output_world_normal_offset() {
+    return output_medium_coverage_offset() + uint((path_settings.propagation.x & PATH_HAS_MEDIA) != 0u);
+}
+uint surface_pass_rows() {
+#if defined(VORK_NO_SURFACE_PASSES) || defined(VORK_NO_PATH_AOV_PASSES)
+    return 0u;
+#else
+    return countbits(path_settings.path_passes.x & (PATH_PASS_WORLD_NORMAL | PATH_PASS_UV | PATH_PASS_AO | PATH_PASS_MIST))
+        + 3u * uint((path_settings.path_passes.x & PATH_PASS_LOBE_COLORS) != 0u);
+#endif
+}
 uint output_address(uint sample, uint pixel, uint channel) {
     uint2 size = path_image_size();
     uint start = path_settings.pool.z;
-    uint stride = output_medium_coverage_offset() + uint((path_settings.propagation.x & PATH_HAS_MEDIA) != 0u);
+    uint stride = output_world_normal_offset() + 4u * surface_pass_rows();
     return start + (sample * size.x * size.y + pixel)*stride + 4u*channel;
 }
 static uint path_environment_plane = 0u;
@@ -221,7 +232,7 @@ uint path_catcher_stride() {
 }
 uint path_lg_offset() { return (path_settings.sampling.w & PATH_CATCHER_FILM) != 0u ? 3u : 0u; }
 uint path_lighting_offset() { return path_lg_offset() + light_group_count(); }
-uint path_variance_offset() { return path_lighting_offset() + (has_lighting_passes() ? 12u : 0u); }
+uint path_variance_offset() { return path_lighting_offset() + (has_lighting_passes() ? 13u : 0u); }
 uint path_extra_guides_offset() { return path_variance_offset() + (has_variance_pass() ? 2u : 0u); }
 
 uint light_group_remap(uint global_slot) {

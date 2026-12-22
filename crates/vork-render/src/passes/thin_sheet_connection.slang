@@ -241,6 +241,13 @@ struct ThinSheetLightEval {
     float g_ratio;
 };
 
+// Only receiver-independent endpoints can be reconnected through the sheet.
+float thin_sheet_emitter_cosine(LightValues lamp,float3 endpoint,float3 world,float3 axis) {
+    if(lamp.falloff.y==REG_EMITTER_RECEIVER_DISK) return 0.;
+    let outward=lamp.position.w==3. ? lamp.direction.xyz : normalize(endpoint-lamp.position.xyz);
+    return dot(emitter_two_sided_interior(lamp,world) ? -outward : outward,-axis);
+}
+
 ThinSheetLightEval thin_sheet_eval_light(
     bool is_directional, bool is_delta, bool is_env,
     uint light_index, LightValues lamp,
@@ -258,7 +265,11 @@ ThinSheetLightEval thin_sheet_eval_light(
         res.g_ratio = 1.;
         return res;
     }
+#ifdef VORK_FACE_IMAGES
+    let delta_q = emitter_endpoint_delta(lamp,endpoint,world_q);
+#else
     let delta_q = endpoint - world_q;
+#endif
     let d2_q = dot(delta_q, delta_q);
     if (!(d2_q > 1e-12)) return res;
     let dist_q = sqrt(d2_q);
@@ -275,9 +286,8 @@ ThinSheetLightEval thin_sheet_eval_light(
         res.g_ratio = 1.;
         return res;
     }
-    let n_l = lamp.position.w == 3. ? lamp.direction.xyz : normalize(endpoint - lamp.position.xyz);
-    let cos_p = dot(n_l, -axis_p);
-    let cos_q = dot(n_l, -axis_q);
+    let cos_p = thin_sheet_emitter_cosine(lamp,endpoint,world_p,axis_p);
+    let cos_q = thin_sheet_emitter_cosine(lamp,endpoint,world_q,axis_q);
     if (!(cos_p > 1e-6) || !(cos_q > 1e-6) || !(dist_p > 1e-6) || !(density_p > 0.)) return res;
     let eval_q = emitter_eval_li<Unspecialized>(lamp, world_q, axis_q);
     let eval_p = emitter_eval_li<Unspecialized>(lamp, world_p, axis_p);
@@ -336,7 +346,7 @@ Closure thin_sheet_unpack_closure(uint at, out float3 smooth_n, out float3 face_
 // Uses one unified state-machine loop with a single thin_sheet_probe_next
 // call site so Slang and Vulkan drivers emit one copy of dielectric_surface
 // and RayQuery without retaining OpFunction DontInline.
-void thin_sheet_resolve(uint slot, uint conn_lg) {
+void thin_sheet_resolve(uint slot, uint conn_lg, bool track_layers, uint first_class, uint scatter_count) {
     let at = thin_sheet_record(slot);
     let requests = path_pixels[at + 17u];
     if (requests == 0u) return;
@@ -419,6 +429,9 @@ void thin_sheet_resolve(uint slot, uint conn_lg) {
                 scale_p = asfloat(path_pixels[at + 41u]);
                 lg_p = path_pixels[at + 42u];
                 lamp = light_values<Unspecialized>(light_index);
+#ifdef VORK_FACE_IMAGES
+                if (lamp.position.w == 3.) endpoint = emitter_plane_endpoint(lamp,world_p,axis_p);
+#endif
                 is_directional = lamp.position.w == 0.;
                 visible = lights[light_index].shadow_offsets[REG_LIGHT_CONTRIBUTION_WORD];
                 lamp_links = lights[light_index].shadow_offsets[REG_LIGHT_LINK_WORD];
@@ -459,6 +472,9 @@ void thin_sheet_resolve(uint slot, uint conn_lg) {
                 q_mis_old = asfloat(path_pixels[at + 39u]);
                 if (!(q_mis_old > 0.)) continue;
                 lamp = light_values<Unspecialized>(light_index);
+#ifdef VORK_FACE_IMAGES
+                if (lamp.position.w == 3.) endpoint = emitter_plane_endpoint(lamp,world_q,axis_q);
+#endif
                 is_directional = lamp.position.w == 0.;
                 visible = lights[light_index].shadow_offsets[REG_LIGHT_CONTRIBUTION_WORD];
                 lamp_links = lights[light_index].shadow_offsets[REG_LIGHT_LINK_WORD];
@@ -477,7 +493,12 @@ void thin_sheet_resolve(uint slot, uint conn_lg) {
                 light_index = path_pixels[at + 51u];
                 lamp = light_values<Unspecialized>(light_index);
                 is_directional = lamp.position.w == 0.;
+#ifdef VORK_FACE_IMAGES
+                endpoint = lamp.position.w == 3. ? emitter_plane_endpoint(lamp,world_q,axis_q)
+                    : (is_directional ? float3(0.) : world_q + axis_q * dist_q);
+#else
                 endpoint = is_directional ? float3(0.) : world_q + axis_q * dist_q;
+#endif
                 visible = lights[light_index].shadow_offsets[REG_LIGHT_CONTRIBUTION_WORD];
                 lamp_links = lights[light_index].shadow_offsets[REG_LIGHT_LINK_WORD];
                 let lflags = lights[light_index].shadow_offsets[REG_LIGHT_RAY_WORD];
@@ -516,15 +537,18 @@ void thin_sheet_resolve(uint slot, uint conn_lg) {
                     q_pdf_shape_q = d;
                 }
             } else {
+#ifdef VORK_FACE_IMAGES
+                let delta_p = emitter_endpoint_delta(lamp,endpoint,world_p);
+#else
                 let delta_p = endpoint - world_p;
+#endif
                 let d2_p = dot(delta_p, delta_p);
                 if (!(d2_p > 1e-12)) continue;
                 dist_p = sqrt(d2_p);
                 axis_p = delta_p / dist_p;
                 if (!is_delta) {
-                    let n_l = lamp.position.w == 3. ? lamp.direction.xyz : normalize(endpoint - lamp.position.xyz);
-                    let cos_p = dot(n_l, -axis_p);
-                    let cos_q = dot(n_l, -axis_q);
+                    let cos_p = thin_sheet_emitter_cosine(lamp,endpoint,world_p,axis_p);
+                    let cos_q = thin_sheet_emitter_cosine(lamp,endpoint,world_q,axis_q);
                     if (!(cos_p > 1e-6) || !(cos_q > 1e-6) || !(dist_q > 1e-6)) continue;
                     let eval_p = emitter_eval_li<Unspecialized>(lamp, world_p, axis_p);
                     let eval_q = emitter_eval_li<Unspecialized>(lamp, world_q, axis_q);
@@ -637,7 +661,11 @@ void thin_sheet_resolve(uint slot, uint conn_lg) {
                         axis_q1 = axis_p;
                         dist_q1 = REG_FP32_MAX;
                     } else {
+#ifdef VORK_FACE_IMAGES
+                        let d_q1 = emitter_endpoint_delta(lamp,endpoint,world_q1);
+#else
                         let d_q1 = endpoint - world_q1;
+#endif
                         let d2_q1 = dot(d_q1, d_q1);
                         if (!(d2_q1 > 1e-12)) break;
                         dist_q1 = sqrt(d2_q1);
@@ -681,7 +709,11 @@ void thin_sheet_resolve(uint slot, uint conn_lg) {
                         axis_q1 = axis_p;
                         dist_q1 = REG_FP32_MAX;
                     } else {
+#ifdef VORK_FACE_IMAGES
+                        let d_q1 = emitter_endpoint_delta(lamp,endpoint,q1.world);
+#else
                         let d_q1 = endpoint - q1.world;
+#endif
                         let d2_q1 = dot(d_q1, d_q1);
                         if (!(d2_q1 > 1e-12)) break;
                         dist_q1 = sqrt(d2_q1);
@@ -823,6 +855,7 @@ void thin_sheet_resolve(uint slot, uint conn_lg) {
             let c_p = thin_sheet_unpack_closure(at, smooth_p, face_p);
             let prep_p = transport_prepare<Unspecialized>(c_p, view_p, true, smooth_p, face_p);
             float3 sheet_contrib = float3(0.);
+            float3 receiver_lobes[2] = {float3(0.), float3(0.)};
             [loop]
             for (uint k = 0u; k < 2u; ++k) {
                 let ev = k == 0u ? REG_RAY_DIFFUSE : REG_RAY_SPECULAR;
@@ -834,11 +867,23 @@ void thin_sheet_resolve(uint slot, uint conn_lg) {
                 let h1a = is_delta ? p_chain_p : p_chain_p * le.pdf_shape_q;
                 let h1b = (is_delta || (is_env && (env_cont_events & ev) == 0u)) ? 0. : p_chain_p * p_w_last;
                 let w2 = thin_sheet_mis3(h2, h1a, h1b);
-                sheet_contrib += f_p * common * w2;
+                let lobe = f_p * common * w2;
+                sheet_contrib += lobe;
+                if (track_layers && scatter_count == 0u) receiver_lobes[k] = lobe;
             }
             if (any(sheet_contrib > float3(0.))) {
                 uint sheet_dropped = 0u;
-                let contrib = clamp_sample(throughput_p * sheet_contrib, connection_limit_p, sheet_dropped) * scale_p;
+                let clipped = clamp_sample_result(throughput_p * sheet_contrib, connection_limit_p, sheet_dropped);
+                let contrib = clipped.value * scale_p;
+                if (track_layers && clipped.valid) {
+                    if (scatter_count == 0u) {
+                        let weight = throughput_p * clipped.scale * scale_p;
+                        add_layer_radiance(slot, LAYER_BUCKET_DIFFUSE_INDIRECT, receiver_lobes[0] * weight);
+                        add_layer_radiance(slot, LAYER_BUCKET_GLOSSY_INDIRECT, receiver_lobes[1] * weight);
+                    } else {
+                        add_classified(slot, first_class, true, contrib);
+                    }
+                }
                 store_vector(PathColumn.RadianceR, slot, load_vector(PathColumn.RadianceR, slot) + contrib);
                 add_light_group_radiance(slot, lg_p, contrib);
                 record_light_drops(slot, sheet_dropped);

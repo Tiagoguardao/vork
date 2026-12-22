@@ -408,6 +408,7 @@ registry! {
     LIGHT_VOLUME_SLOT_WORD: usize => u32, "REG_LIGHT_VOLUME_SLOT_WORD" = 4;
     LIGHT_FIBRE_SLOT_WORD: usize => u32, "REG_LIGHT_FIBRE_SLOT_WORD" = 5;
     LIGHT_GROUP_WORD: usize => u32, "REG_LIGHT_GROUP_WORD" = 6;
+    LIGHT_PROFILE_GUIDE_WORD: usize => u32, "REG_LIGHT_PROFILE_GUIDE_WORD" = 7;
     // Enable unquantized pre-exposure colour and geometric control stores.
     OUTPUT_FLOAT_COLOR: u32 => u32, "REG_OUTPUT_FLOAT_COLOR" = 32;
     OUTPUT_FLOAT_DEPTH: u32 => u32, "REG_OUTPUT_FLOAT_DEPTH" = 64;
@@ -423,6 +424,8 @@ registry! {
     OUTPUT_STUDIO_VISIBILITY_CONTROLS: u32 => u32, "REG_OUTPUT_STUDIO_VISIBILITY_CONTROLS" = 8192;
     OUTPUT_CLAMP_SPECTRAL_BEAUTY: u32 => u32, "REG_OUTPUT_CLAMP_SPECTRAL_BEAUTY" = 16384;
     OUTPUT_FLOAT_NOISY: u32 => u32, "REG_OUTPUT_FLOAT_NOISY" = 32768;
+    OUTPUT_VECTOR_PREVIOUS: u32 => u32, "REG_OUTPUT_VECTOR_PREVIOUS" = 65536;
+    OUTPUT_VECTOR_NEXT: u32 => u32, "REG_OUTPUT_VECTOR_NEXT" = 131072;
     FLOAT_COLOR_PLANE: usize => u32, "REG_FLOAT_COLOR_PLANE" = 4;
     FLOAT_DEPTH_PLANE: usize => u32, "REG_FLOAT_DEPTH_PLANE" = 8;
     FLOAT_NORMAL_PLANE: usize => u32, "REG_FLOAT_NORMAL_PLANE" = 9;
@@ -761,7 +764,6 @@ registry! {
     LOOP_SITE_COMPOSITION_NODES: u32 => u32, "REG_LOOP_SITE_COMPOSITION_NODES" = 81;
     LOOP_SITE_COMPOSITION_OUTPUT: u32 => u32, "REG_LOOP_SITE_COMPOSITION_OUTPUT" = 82;
     LOOP_SITE_REFLECTION_SLOT_SCAN: u32 => u32, "REG_LOOP_SITE_REFLECTION_SLOT_SCAN" = 83;
-    LOOP_SITE_REFLECTION_MASK_SCAN: u32 => u32, "REG_LOOP_SITE_REFLECTION_MASK_SCAN" = 84;
     LOOP_SITE_REFLECTION_TRACE_SAMPLES: u32 => u32, "REG_LOOP_SITE_REFLECTION_TRACE_SAMPLES" = 85;
     LOOP_SITE_REFLECTION_GATHER_SAMPLES: u32 => u32, "REG_LOOP_SITE_REFLECTION_GATHER_SAMPLES" = 86;
     LOOP_SITE_REFLECTION_RESOLVE: u32 => u32, "REG_LOOP_SITE_REFLECTION_RESOLVE" = 114;
@@ -818,6 +820,9 @@ registry! {
     // ray words independent, with the complete scalar block aligned to float4.
     LIGHT_RAY_WORD: usize => u32, "REG_LIGHT_RAY_WORD" = 2;
     LIGHT_RAY_LINK_WORD: usize => u32, "REG_LIGHT_RAY_LINK_WORD" = 3;
+    EMITTER_OUTWARD_SPHERE: f32 => f32, "REG_EMITTER_OUTWARD_SPHERE" = 1.;
+    EMITTER_TWO_SIDED_SPHERE: f32 => f32, "REG_EMITTER_TWO_SIDED_SPHERE" = 2.;
+    EMITTER_RECEIVER_DISK: f32 => f32, "REG_EMITTER_RECEIVER_DISK" = 3.;
     LIGHT_RAY_SHADOWED: u32 => u32, "REG_LIGHT_RAY_SHADOWED" = 1;
     LIGHT_RAY_SHADOWED_BY_ALL: u32 => u32, "REG_LIGHT_RAY_SHADOWED_BY_ALL" = 2;
     // Installed caster topology: no draw needs a candidate opacity test.
@@ -1166,8 +1171,6 @@ pub const LOOP_SITES: &[LoopSite] = &[
         limit: LoopLimit::Installed("the installed evaluation record capacity"), fix: "check the per-sample composition order links" },
     LoopSite { site: LOOP_SITE_REFLECTION_SLOT_SCAN, name: "reflection_receiver.slang ReflectionSlots.next receiver walk",
         limit: LoopLimit::Installed("the dense slots and allocated visibility pool"), fix: "check the reflection receiver cursor and overflow links" },
-    LoopSite { site: LOOP_SITE_REFLECTION_MASK_SCAN, name: "reflection_receiver.slang ReflectionSlots.next mask words",
-        limit: LoopLimit::Installed("the requested mask-word range"), fix: "check the reflection receiver sample range" },
     LoopSite { site: LOOP_SITE_REFLECTION_TRACE_SAMPLES, name: "reflections_hits.slang trace_reflection_slots covered sample batches",
         limit: LoopLimit::Installed("one batch of up to 32 samples per dense or allocated overflow slot"), fix: "check the reflection sample range and receiver cursor" },
     LoopSite { site: LOOP_SITE_REFLECTION_GATHER_SAMPLES, name: "reflections_hits.slang gather_reflection_slots covered sample batches",

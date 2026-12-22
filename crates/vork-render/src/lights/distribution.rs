@@ -45,8 +45,7 @@ pub(crate) fn nodes(lights: &[Light]) -> anyhow::Result<Vec<Node>> {
 // factor at every receiver. Keep installed identities, including black gaps.
 pub(crate) fn prepare_score_runs(lights: &mut [Light]) {
     let active = |l: &Light| l.radiance[..3].iter().any(|&v| v != 0.);
-    let power = |l: &Light| l.radiance[..3].iter().zip(crate::constants::LUMINANCE_REC709)
-        .map(|(&v, c)| f64::from(v) * f64::from(c)).sum::<f64>().max(0.);
+    let power = Light::selection_power;
     let mut start = 0;
     while start < lights.len() {
         let mut end = start + 1;

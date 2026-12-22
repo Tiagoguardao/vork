@@ -396,11 +396,37 @@ fn pipeline_with_table(
         Ok(crate::pipelines::Drawn::inline(pipeline))
 }
 
+// Query only the selected GPU. The registry property is optional, including
+// on non-Apple devices and when the process cannot access the registry.
+#[cfg(target_os="macos")]
+fn shader_cores(device: &wgpu::Device) -> Option<u32> {
+    use objc2_core_foundation::{CFNumber, CFRetained, CFString};
+    use objc2_io_kit::{IOObjectRelease, IORegistryEntryCreateCFProperty,
+        IORegistryEntryIDMatching, IOServiceGetMatchingService};
+    use objc2_metal::MTLDevice;
+
+    let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
+    let id = hal.raw_device().registryID();
+    let key = CFString::from_str("gpu-core-count");
+    // IOKit consumes the matching dictionary. Its mutable dictionary is
+    // also a CFDictionary. Release the service even if the key is absent.
+    let value = unsafe {
+        let matching = IORegistryEntryIDMatching(id)?;
+        let service = IOServiceGetMatchingService(0, Some(CFRetained::cast_unchecked(matching)));
+        if service == 0 { return None; }
+        let property = IORegistryEntryCreateCFProperty(service, Some(&key), None, 0);
+        IOObjectRelease(service);
+        property?
+    };
+    u32::try_from(value.downcast_ref::<CFNumber>()?.as_i64()?).ok()
+}
+
 // Metal consumes group counts while path stages consume item counts. Transfer
 // the final queue size into threadgroup dimensions in the same serial encoder as
 // its consumer. A separate indirect buffer keeps wgpu resource usages disjoint.
 #[cfg(target_os="macos")]
 pub(crate) struct Indirect {
+    pub(super) shader_cores: Option<u32>,
     pipeline: wgpu::ComputePipeline,
     args: wgpu::Buffer,
 }
@@ -451,7 +477,7 @@ impl Indirect {
             label: Some("path indirect threadgroups"), size: 12,
             usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
         });
-        Self {pipeline,args}
+        Self {pipeline,args,shader_cores:shader_cores(d)}
     }
 
     pub(super) fn bind(&self,d:&wgpu::Device,state:&wgpu::Buffer,settings:&wgpu::Buffer)

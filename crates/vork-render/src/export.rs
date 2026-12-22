@@ -1462,6 +1462,7 @@ impl Export {
                     radius,
                     spot_size,
                     spot_blend,
+                    falloff_smooth,
                     illuminates,
                     shadowed_by,
                     image,
@@ -1507,6 +1508,16 @@ impl Export {
                                 "refused",
                                 "replace temperature with evaluated RGB color",
                                 true,
+                            );
+                        }
+                        if *falloff_smooth > 0. {
+                            w.issue(
+                                "light_falloff",
+                                &address,
+                                "distance smoothing",
+                                "punctual emitter uses inverse-square falloff at every distance",
+                                "set falloff_smooth to zero or acknowledge light_falloff",
+                                false,
                             );
                         }
                         if (*angle > 0. && kind == "directional") || *radius > 0. {

@@ -144,15 +144,7 @@ impl Scene {
                     };
                     for name in materials {
                         if let Some(material) = scene.materials.get(name) {
-                            for input in material.inputs.values() {
-                                let image = match input {
-                                    Input::Texture(binding) => Some(&binding.image),
-                                    _ => None,
-                                };
-                                if let Some(name) = image {
-                                    out.insert(name.clone());
-                                }
-                            }
+                            out.extend(material.image_names().cloned());
                         }
                     }
                 }

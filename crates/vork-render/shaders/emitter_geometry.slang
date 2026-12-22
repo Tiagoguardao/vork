@@ -29,6 +29,57 @@ float emitter_angle(float y,float x) {
     angle+=fma(sy,cosine,-sx*sine)/(sx*cosine+sy*sine);
     return angle;
 }
+#ifdef VORK_FACE_IMAGES
+// Within the fitted panel, mirrored repeat and clamp select the same
+// outside neighbor. A repeating axis blends the opposite edge.
+float3 panel_texel(StructuredBuffer<uint> words,uint base,int2 pixel,int2 size,uint flags) {
+    let bounded=clamp(pixel,int2(0),size-1);
+    let wrapped=select(pixel<0,size-1,select(pixel>=size,int2(0),pixel));
+    let xy=int2((flags&2u)!=0u ? wrapped.x : bounded.x,(flags&4u)!=0u ? wrapped.y : bounded.y);
+    let start=base+3u+3u*uint(xy.y*size.x+xy.x);
+    return asfloat(uint3(words[start],words[start+1u],words[start+2u]));
+}
+float3 panel_blend(float3 a,float3 b,float weight) { return (1.-weight)*a+weight*b; }
+// USD Lux RectLight places minimum file coordinates at local (+X,+Y).
+#ifdef VORK_PATH_SURFACE_SLANG_OUTLINE
+[noinline]
+#endif
+float3 emitter_face<V:IVariant>(LightValues l,float3 relative,StructuredBuffer<uint> words) {
+    if(!V.has_emitter_profiles) return float3(1.);
+    let tag=asuint(l.radiance.w);
+    if(tag==0u) return float3(1.);
+    let base=(tag&0x7fffffffu)-1u;
+    let u=(tag&0x80000000u)!=0u ? -l.emitter_u.xyz : l.emitter_u.xyz;
+    let v=l.emitter_v.xyz;
+    let uv=saturate(.5-float2(dot(relative,u)/dot(u,u),dot(relative,v)/dot(v,v)));
+    let size=int2(words[base],words[base+1u]);
+    let flags=words[base+2u];
+    if((flags&1u)==0u) return panel_texel(words,base,int2(uv*float2(size)),size,flags);
+    let p=uv*float2(size)-.5;
+    let near=int2(floor(p));
+    let t=frac(p);
+    return panel_blend(panel_blend(panel_texel(words,base,near,size,flags),panel_texel(words,base,near+int2(1,0),size,flags),t.x),
+                       panel_blend(panel_texel(words,base,near+int2(0,1),size,flags),panel_texel(words,base,near+int2(1,1),size,flags),t.x),t.y);
+}
+
+// Keep a panel endpoint relative to its center, including through reconnections.
+float3 emitter_plane_endpoint(LightValues l,float3 world,float3 direction) {
+    let center=l.position.xyz-world;
+    let normal=cross(l.emitter_u.xyz,l.emitter_v.xyz);
+    let distance=dot(normal,center)/dot(normal,direction);
+    return distance*direction-center;
+}
+
+float3 emitter_endpoint_delta(LightValues l,float3 endpoint,float3 world) {
+    return l.position.w==3. ? (l.position.xyz-world)+endpoint : endpoint-world;
+}
+
+float3 emitter_ray_face<V:IVariant>(LightValues l,float3 world,float3 direction,StructuredBuffer<uint> words) {
+    if(!V.has_emitter_profiles || asuint(l.radiance.w)==0u) return float3(1.);
+    return emitter_face<V>(l,emitter_plane_endpoint(l,world,direction),words);
+}
+
+#endif
 // Original Type C angular knots, not a proposal texture or peak-normalized map.
 float emitter_profile_words(LightValues l,float3 outgoing,StructuredBuffer<uint> words) {
     let base=asuint(l.emission.w);if(base==0u) {return 1.;}
@@ -51,13 +102,55 @@ float emitter_profile<V:IVariant>(LightValues l,float3 outgoing,StructuredBuffer
     if(!V.has_emitter_profiles) {return 1.;}
     return emitter_profile_words(l,outgoing,words);
 }
-float emitter_window(LightValues l,float3 world,float3 direction) {
+#ifdef VORK_FACE_IMAGES
+// Keep the ordinary product fast. Recover representable products when an
+// intermediate overflows or underflows despite a later compensating factor.
+#ifdef VORK_PATH_SURFACE_SLANG_OUTLINE
+[noinline]
+#endif
+float panel_channel(float power,float face,float profile,float gain,float window=1.) {
+    if(power==0. || face==0. || profile==0. || gain==0. || window==0.) return 0.;
+    let polarity=sign(power);
+    let magnitude=abs(power);
+    if(face>0. && window>0.) {
+        let angular=magnitude*profile;
+        let scaled=angular*gain;
+        let filtered=scaled*face;
+        let result=filtered*window;
+        if(min(min(angular,scaled),filtered)>=1.17549435e-38 && result>0. && isfinite(result)) return polarity*result;
+    }
+    let face_exponent=log2(face);
+    let exponent=log2(magnitude)+log2(profile)+log2(gain)+log2(window)+face_exponent;
+    return polarity*(exponent>=128. ? REG_FP32_MAX : exp2(exponent));
+}
+#ifdef VORK_PATH_SURFACE_SLANG_OUTLINE
+[noinline]
+#endif
+float3 panel_radiance(float3 power,float3 face,float profile,float gain,float window=1.) {
+    return float3(panel_channel(power.x,face.x,profile,gain,window),
+                  panel_channel(power.y,face.y,profile,gain,window),
+                  panel_channel(power.z,face.z,profile,gain,window));
+}
+#endif
+bool emitter_two_sided_interior(LightValues light,float3 world) {
+    let delta=world-light.position.xyz;
+    return light.falloff.y==REG_EMITTER_TWO_SIDED_SPHERE && light.params.y>0. && dot(delta,delta)<=light.params.y*light.params.y;
+}
+float emitter_distance_window(float smooth,float distance) {
+    return smooth>0. ? 1./(1.+(smooth/distance)/distance) : 1.;
+}
+float emitter_disk_cap_height(float distance,float radius) {
+    let hypotenuse=length(float2(distance,radius));
+    return (radius/hypotenuse)*(radius/(hypotenuse+distance));
+}
+float emitter_window(LightValues l,float3 world,float3 direction,float distance) {
     var value=1.;
     if(l.position.w>0. && l.projection.y>0.) {
         let relative=(l.position.xyz-world)/l.projection.y;let ratio=dot(relative,relative);
         value=max(1.-ratio*ratio,0.);
     }
-    if(l.position.w==2.) {
+    value*=emitter_distance_window(l.falloff.x,distance);
+    if(l.position.w==2. && !emitter_two_sided_interior(l,world)) {
         let cosine=dot(-direction,normalize(l.direction.xyz));let outer=l.direction.w;let inner=l.radiance.w;
         var cone=select(cosine>=outer,1.,0.);
         if(inner>outer) {let t=saturate((cosine-outer)/(inner-outer));cone=select(l.projection.z>0.,t*t,smoothstep(outer,inner,cosine));}
@@ -151,8 +244,16 @@ EmitterEvaluation spread_eval_offset<V:IVariant>(LightValues l,float3 world,Spre
     result.distance=distance;
     result.pdf=distance*distance*distance/(region.area*f.z);
     if(!(edge>0.) || !spread_covers(f,offset)) return result;
+#ifdef VORK_FACE_IMAGES
+    let profile=emitter_profile<V>(l,-direction,words);
+    let window=emitter_window(l,world,direction,distance);
+    if(!V.has_emitter_profiles || asuint(l.radiance.w)==0u)
+        result.radiance=l.radiance.rgb*profile*(l.projection.w*edge/(REG_PI*spread_emitter_area(f)))*window;
+    else result.radiance=panel_radiance(l.radiance.rgb,emitter_ray_face<V>(l,world,direction,words),profile,l.projection.w*edge/(REG_PI*spread_emitter_area(f)),window);
+#else
     result.radiance=l.radiance.rgb*emitter_profile<V>(l,-direction,words)*(l.projection.w*edge/(REG_PI*spread_emitter_area(f)))
-        *emitter_window(l,world,direction);
+        *emitter_window(l,world,direction,distance);
+#endif
     return result;
 }
 EmitterEvaluation spread_eval_li<V:IVariant>(LightValues l,float3 world,float3 direction,StructuredBuffer<uint> words) {
@@ -257,6 +358,43 @@ float3 emitter_cone_direction(float3 axis, float one_minus_cosine, float u, floa
     let height=u*one_minus_cosine;let radius=sqrt(max(height*(2.-height),0.));
     return basis_direction(axis,float3(radius*cos(REG_TAU*v),radius*sin(REG_TAU*v),1.-height));
 }
+// A receiver inside a two-sided sphere sees the exit along every direction.
+float emitter_exit_distance(float3 delta,float radius,float3 direction) {
+    let perpendicular=cross(delta,direction);
+    return dot(delta,direction)+sqrt(max(0.,radius*radius-dot(perpendicular,perpendicular)));
+}
+
+float3 sample_local_emitter(LightValues l,float3 world,float2 u,out float distance,out float pdf) {
+    let delta=l.position.xyz-world;
+    let squared=dot(delta,delta);
+    let radius=l.params.y;
+    distance=sqrt(squared);
+    pdf=0.;
+    let axis=distance>0. ? delta/distance : float3(0.);
+    if(radius==0.) return axis;
+    if(l.falloff.y==REG_EMITTER_RECEIVER_DISK) {
+        if(distance==0.) return axis;
+        let height=emitter_disk_cap_height(distance,radius);
+        let direction=emitter_cone_direction(axis,height,u.x,u.y);
+        distance/=dot(axis,direction);
+        pdf=1./(REG_TAU*height);
+        return direction;
+    }
+    if(squared<=radius*radius) {
+        if(l.falloff.y!=REG_EMITTER_TWO_SIDED_SPHERE) return axis;
+        let direction=emitter_cone_direction(float3(0.,0.,1.),2.,u.x,u.y);
+        distance=emitter_exit_distance(delta,radius,direction);
+        if(distance>0.) pdf=1./(4.*REG_PI);
+        return direction;
+    }
+    let ratio=radius*radius/squared;
+    let cos_max=sqrt(max(1.-ratio,0.));
+    let direction=emitter_cone_direction(axis,ratio/(1.+cos_max),u.x,u.y);
+    let perpendicular=cross(delta,direction);
+    distance=dot(delta,direction)-sqrt(max(radius*radius-dot(perpendicular,perpendicular),0.));
+    pdf=(1.+cos_max)/(REG_TAU*ratio);
+    return direction;
+}
 float3 emitter_direction(LightValues l, float3 world, float2 u, out float distance) {
     var axis=normalize(-l.direction.xyz);distance=REG_FP32_MAX;
     if (l.position.w==0. && l.params.y>0.) {
@@ -270,11 +408,9 @@ float3 emitter_direction(LightValues l, float3 world, float2 u, out float distan
             if (l.emitter_u.w>0.) {let r=sqrt(u.x)*.5;let phi=REG_TAU*u.y;sample=r*float2(cos(phi),sin(phi));}
             point+=sample.x*l.emitter_u.xyz+sample.y*l.emitter_v.xyz;
             distance=length(point-world);axis=distance>0. ? (point-world)/distance : float3(0.);
-        } else if (l.params.y>0. && distance>l.params.y) {
-            let ratio=l.params.y/distance;let square=ratio*ratio;
-            axis=emitter_cone_direction(axis,square/(1.+sqrt(1.-square)),u.x,u.y);
-            let along=dot(delta,axis);let perpendicular=cross(delta,axis);
-            distance=along-sqrt(max(l.params.y*l.params.y-dot(perpendicular,perpendicular),0.));
+        } else {
+            float pdf;
+            axis=sample_local_emitter(l,world,u,distance,pdf);
         }
     }
     return axis;
@@ -341,7 +477,13 @@ bool emitter_delta(LightValues l) {
 #endif
     return l.position.w!=3. && l.params.y==0.;
 }
-EmitterEvaluation emitter_eval_li<V:IVariant>(LightValues l, float3 world, float3 direction, StructuredBuffer<uint> words) {
+float3 local_emitter_radiance<V:IVariant>(LightValues l,float3 world,float3 direction,
+    float distance,StructuredBuffer<uint> words) {
+    let radius=l.params.y;
+    return l.radiance.rgb/(4.*REG_PI*REG_PI*radius*radius)
+        *emitter_window(l,world,direction,distance)*emitter_profile<V>(l,-direction,words);
+}
+EmitterEvaluation emitter_eval_li<V:IVariant>(LightValues l, float3 world, float3 direction, StructuredBuffer<uint> words,float minimum=0.) {
     EmitterEvaluation result={};if (emitter_delta(l)) {return result;}
     if (l.position.w==0.) {
         let axis=normalize(-l.direction.xyz);let sine=sin(l.params.y);
@@ -354,16 +496,36 @@ EmitterEvaluation emitter_eval_li<V:IVariant>(LightValues l, float3 world, float
     }
     if (l.position.w<3.) {
         let delta=l.position.xyz-world;let squared=dot(delta,delta);let radius=l.params.y;
-        // A physical outward-emitting sphere does not illuminate its interior.
-        if (squared<=radius*radius) {return result;}
-        let along=dot(delta,direction);let perpendicular=cross(delta,direction);
-        let discriminant=radius*radius-dot(perpendicular,perpendicular);
-        if (along<=0. || discriminant<0.) {return result;}
-        let ratio=radius*radius/squared;
-        result.pdf=(1.+sqrt(1.-ratio))/(REG_TAU*ratio);
-        result.radiance=l.radiance.rgb/(4.*REG_PI*REG_PI*radius*radius);
-        result.radiance*=emitter_window(l,world,direction)*emitter_profile<V>(l,-direction,words);
-        result.distance=along-sqrt(discriminant);return result;
+        let along=dot(delta,direction);
+        if(l.falloff.y==REG_EMITTER_RECEIVER_DISK) {
+            if(along<=0.) return result;
+            result.distance=squared/along;
+            let offset=result.distance*direction-delta;
+            if(dot(offset,offset)>radius*radius) return result;
+            let height=emitter_disk_cap_height(sqrt(squared),radius);
+            result.pdf=1./(REG_TAU*height);
+        } else {
+            let perpendicular=cross(delta,direction);
+            let discriminant=radius*radius-dot(perpendicular,perpendicular);
+            if(discriminant<0.) return result;
+            if(squared<=radius*radius) {
+                if(l.falloff.y!=REG_EMITTER_TWO_SIDED_SPHERE) return result;
+                result.distance=along+sqrt(discriminant);
+                if(result.distance<=0.) return result;
+                result.pdf=1./(4.*REG_PI);
+            } else {
+                if(along<=0.) return result;
+                let ratio=radius*radius/squared;
+                result.pdf=(1.+sqrt(1.-ratio))/(REG_TAU*ratio);
+                let half_chord=sqrt(discriminant);
+                result.distance=along-half_chord;
+                // A clipped entry leaves the inner face visible on two-sided lamps.
+                if(result.distance<minimum && l.falloff.y==REG_EMITTER_TWO_SIDED_SPHERE)
+                    result.distance=along+half_chord;
+            }
+        }
+        result.radiance=local_emitter_radiance<V>(l,world,direction,result.distance,words);
+        return result;
     }
 #ifndef VORK_NO_AREA_SPREAD
     if(l.emitter_v.w!=0.) return spread_eval_li<V>(l,world,direction,words);
@@ -382,9 +544,19 @@ EmitterEvaluation emitter_eval_li<V:IVariant>(LightValues l, float3 world, float
     if (ellipse ? dot(coordinate,coordinate)>1. : any(abs(coordinate)>1.)) {return result;}
     let area=4.*sqrt(square)*(ellipse ? REG_PI*.25 : 1.);
     result.pdf=distance*distance/(area*abs(denominator)/sqrt(square));
+#ifdef VORK_FACE_IMAGES
+    let profile=emitter_profile<V>(l,-direction,words);
+    let window=l.position.w>0. ? emitter_window(l,world,direction,distance) : 1.;
+    if(!V.has_emitter_profiles || asuint(l.radiance.w)==0u)
+        result.radiance=l.radiance.rgb*profile/(REG_PI*area)*window;
+    else result.radiance=panel_radiance(l.radiance.rgb,emitter_face<V>(l,q,words),profile,1./(REG_PI*area),window);
+#else
     result.radiance=l.radiance.rgb*emitter_profile<V>(l,-direction,words)/(REG_PI*area);
+#endif
     result.distance=l.position.w>0. ? distance : REG_FP32_MAX;
-    if (l.position.w>0.) {result.radiance*=emitter_window(l,world,direction);}
+#ifndef VORK_FACE_IMAGES
+    if (l.position.w>0.) {result.radiance*=emitter_window(l,world,direction,distance);}
+#endif
     return result;
 }
 
@@ -401,7 +573,7 @@ EmitterEvaluation camera_local_emitter(Frame f,StructuredBuffer<Light> source_li
         if((record.shadow_offsets[REG_LIGHT_CONTRIBUTION_WORD]&REG_RAY_CAMERA)==0u) continue;
         let light=specialized_light<Unspecialized>(record);
         if(light.position.w!=1. && light.position.w!=2.) continue;
-        let hit=emitter_eval_li<Unspecialized>(light,origin,direction,words);
+        let hit=emitter_eval_li<Unspecialized>(light,origin,direction,words,minimum);
         if(hit.distance>=minimum && hit.distance<nearest.distance && any(hit.radiance>0.)) {
             nearest=hit;
             source=i;

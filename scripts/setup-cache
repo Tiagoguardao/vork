@@ -48,7 +48,7 @@ def bake(binary, scene, *, setup_only=False, output=None, smoke_output=None):
             os.link(binary, executable)
         except OSError:
             shutil.copy2(binary, executable)
-        for name in ("vork-slang-filesystem", "vork-build.json", "libraries", "slang", "oidn"):
+        for name in ("vork-slang-filesystem", "vork-build.json", "libraries", "slang", "oidn", "vork-media"):
             source = binary.parent / name
             if source.exists():
                 (stage / name).symlink_to(source, target_is_directory=source.is_dir())

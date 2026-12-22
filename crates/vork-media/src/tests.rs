@@ -51,7 +51,7 @@ fn compare_index(path: &Path, incomplete: bool) -> Result<()> {
             assert!(matches!(state.tail, Tail::Reading(_)));
             #[cfg(all(vork_avformat, target_os = "linux"))]
             assert!(matches!(state.tail, Tail::Reading(PictureReader::Native(_))),
-                "libavformat 60 should serve these fixtures");
+                "native libavformat should serve these fixtures");
             assert_eq!(state.len(), 1);
         }
     }
@@ -402,6 +402,47 @@ fn native_and_ffprobe_extract_identical_stream_facts() -> Result<()> {
             assert!(video.alpha_mode);
             assert!(native_streams.audio.is_none());
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_media_tools_identify_the_dependency() -> Result<()> {
+    // Isolate PATH from tests that encode fixtures in this process.
+    const CHILD: &str = "VORK_TEST_MISSING_MEDIA_TOOLS";
+    if std::env::var_os(CHILD).is_none() {
+        let empty = tempfile::tempdir()?;
+        let executable = empty.path().join(format!("test{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(std::env::current_exe()?, &executable)?;
+        let status = Command::new(executable)
+            .args(["--exact", "tests::missing_media_tools_identify_the_dependency"])
+            .env(CHILD, "1")
+            .env("PATH", empty.path())
+            .status()?;
+        ensure!(status.success(), "missing-tool child failed");
+        return Ok(());
+    }
+
+    let file = tempfile::NamedTempFile::new()?;
+    let media = MediaRevision::open(file.path())?;
+    let probe = media.external_streams().err().context("unexpected ffprobe")?;
+    let decode = DecoderProcess::start(tool_command("ffmpeg")).err().context("unexpected ffmpeg")?;
+    for (name, error) in [("ffprobe", probe.to_string()), ("ffmpeg", decode.to_string())] {
+        assert!(error.contains(name) && error.contains("PATH"), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn incomplete_media_package_points_to_the_package() -> Result<()> {
+    let package = tempfile::tempdir()?;
+    let tools = package.path().join("vork-media");
+    std::fs::create_dir(&tools)?;
+    for tool in ["ffmpeg", "ffprobe"] {
+        let command = Command::new(tools.join(tool));
+        let error = DecoderProcess::start(command).err().context("unexpected packaged tool")?;
+        let message = error.to_string();
+        assert!(message.contains(tool) && message.contains("package") && !message.contains("PATH"), "{message}");
     }
     Ok(())
 }

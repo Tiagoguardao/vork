@@ -6,19 +6,41 @@ public interface IPhotonSourceWeights {
     static float weight(uint index, uint last);
 }
 public void photon_build_prefix<W:IPhotonSourceWeights>(RWStructuredBuffer<uint> prefix,uint start,uint count) {
+#ifdef VORK_FACE_IMAGES
+    float largest=0.;
+#else
     float total=0.;
+#endif
     uint active=0u;
     for(uint i=0u;i<count;i++) {
         float weight=W.weight(i,count-1u);
         // Animated radiance can be nonpositive even when the authored light is valid.
         weight=weight>0. ? weight : 0.;
+#ifdef VORK_FACE_IMAGES
+        weight=min(weight,REG_FP32_MAX);
+        largest=max(largest,weight);
+#else
         total+=weight;
+#endif
         active+=uint(weight>0.);
+#ifdef VORK_FACE_IMAGES
+        prefix[start+i]=asuint(weight);
+#else
         prefix[start+i]=asuint(total);
         // Distinguish a positive source whose addition rounded away.
         if(weight>0.) prefix[start+i]|=0x80000000u;
+#endif
     }
     if(active==0u) return;
+#ifdef VORK_FACE_IMAGES
+    float total=0.;
+    for(uint i=0u;i<count;i++) {
+        let weight=asfloat(prefix[start+i]);
+        total+=weight/largest;
+        // Reserve tickets even if this source rounded out of the prefix.
+        prefix[start+i]=asuint(total)|(weight>0. ? 0x80000000u : 0u);
+    }
+#endif
     let floor_tickets=max(1u,(photon_tickets/64u)/active);
     let proportional=photon_tickets-active*floor_tickets;
     uint reserved=0u;

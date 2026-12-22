@@ -1,0 +1,88 @@
+#!/bin/bash
+# Build a relocatable LGPL input runtime and the matching development headers.
+# The caller supplies an empty working directory and MACOSX_DEPLOYMENT_TARGET.
+set -euo pipefail
+out=$1
+mkdir -p "$out/runtime" "$out/include"
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+fetch() {
+    curl -fsSL "$1" -o "${1##*/}"
+    echo "$2  ${1##*/}" | shasum -a 256 -c -
+}
+fetch https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz 8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
+fetch https://distfiles.ariadne.space/pkgconf/pkgconf-2.3.0.tar.xz 3a9080ac51d03615e7c1910a0a2a8df08424892b5f13b0628a204d3fcce0ea8b
+fetch https://download.videolan.org/pub/videolan/dav1d/1.5.1/dav1d-1.5.1.tar.xz 401813f1f89fa8fd4295805aa5284d9aed9bc7fc1fdbe554af4292f64cbabe21
+fetch https://github.com/webmproject/libvpx/archive/refs/tags/v1.15.2.tar.gz 26fcd3db88045dee380e581862a6ef106f49b74b6396ee95c2993a260b4636aa
+fetch https://github.com/sekrit-twc/zimg/archive/refs/tags/release-3.0.6.tar.gz be89390f13a5c9b2388ce0f44a5e89364a20c1c57ce46d382b1fcc3967057577
+p=$PWD/deps
+export PATH="$p/bin:/usr/bin:/bin:/usr/sbin:/sbin" PKG_CONFIG_PATH="$p/lib/pkgconfig"
+python3 -m venv "$p"
+pip install --only-binary=:all: --require-hashes -r /dev/stdin <<'WHEELS'
+meson==1.6.1 --hash=sha256:3f41f6b03df56bb76836cc33c94e1a404c3584d48b3259540794a60a21fad1f9
+ninja==1.11.1.3 --hash=sha256:2b4879ea3f1169f3d855182c57dcc84d1b5048628c8b7be0d702b81882a37237
+WHEELS
+tar xf pkgconf-2.3.0.tar.xz
+(cd pkgconf-2.3.0; ./configure --prefix="$p" --disable-shared; make -j6 install)
+ln -s pkgconf "$p/bin/pkg-config"
+tar xf dav1d-1.5.1.tar.xz
+meson setup davbuild dav1d-1.5.1 --prefix="$p" --default-library=static --buildtype=release -Denable_tests=false -Denable_tools=false
+ninja -C davbuild -j6 install
+tar xf v1.15.2.tar.gz
+(cd libvpx-1.15.2; ./configure --target=arm64-darwin24-gcc --prefix="$p" --disable-tools --disable-examples --disable-unit-tests --disable-docs --enable-pic; make -j6; make install)
+tar xf release-3.0.6.tar.gz
+(cd zimg-release-3.0.6
+find src/zimg -name '*.cpp' ! -path '*/x86/*' | xargs -P6 -n1 clang++ -std=c++17 -DZIMG_ARM -O3 -ffp-contract=off -Isrc/zimg -c
+ar rcs "$p/lib/libzimg.a" *.o
+cp src/zimg/api/zimg.h "$p/include"
+sed "s|@prefix@|$p|;s|@libdir@|$p/lib|;s|@includedir@|$p/include|;s|@VERSION@|3.0.6|;s|@STL_LIBS@|-lc++|" zimg.pc.in > "$p/lib/pkgconfig/zimg.pc")
+
+cp dav1d-1.5.1/COPYING "$out/runtime/dav1d-COPYING"
+cp dav1d-1.5.1/doc/PATENTS "$out/runtime/dav1d-PATENTS"
+cp zimg-release-3.0.6/COPYING "$out/runtime/zimg-COPYING"
+cp libvpx-1.15.2/LICENSE "$out/runtime/libvpx-LICENSE"
+cp libvpx-1.15.2/PATENTS "$out/runtime/libvpx-PATENTS"
+
+# FFmpeg 9.0.2 selects GPL-marked AArch64 CRC and AC3 assembly even in
+# the default build. Keep its portable implementations. Perlin and codecview
+# also pull in restricted helpers without checking the licence.
+tar xf ffmpeg-9.0.2.tar.xz
+cd ffmpeg-9.0.2
+sed -i '' '/aarch64\/crc.o/d' libavutil/aarch64/Makefile
+sed -i '' '/aarch64\/ac3dsp/d' libavcodec/aarch64/Makefile
+sed -i '' 's/ARCH_AARCH64/0/g' libavutil/crc.c libavcodec/ac3dsp.c
+cp COPYING.LGPLv2.1 "$out/runtime/"
+find . -type f > ../sources
+./configure --prefix="$p" --install-name-dir=@loader_path --disable-autodetect --disable-gpl --disable-nonfree --disable-filter=perlin,codecview --enable-shared --disable-static --disable-doc --disable-debug --disable-network --disable-ffplay --enable-videotoolbox --enable-zlib --enable-libvpx --enable-libdav1d --enable-libzimg --pkg-config-flags=--static --extra-libs=-lc++ --extra-cflags="-I$p/include" --extra-ldflags="-L$p/lib"
+grep -Fx '#define FFMPEG_LICENSE "LGPL version 2.1 or later"' config.h
+make -j6
+make install
+
+# Package corresponding source after component selection. Keep build files
+# and public headers, but only include filter implementations and internal
+# headers used by this build. Omit unused test and platform code.
+python3 - <<'PYTHON'
+from pathlib import Path
+used = set()
+for dep in Path('.').rglob('*.d'):
+    used.update(Path(item) for item in dep.read_text().split())
+with open('../selected', 'w') as selected:
+    for name in Path('../sources').read_text().splitlines():
+        path = Path(name)
+        if path.parts[0] == 'libavfilter' and path.suffix in {'.c', '.h', '.asm', '.S'}:
+            if path not in used and not (Path('../deps/include') / path).exists():
+                continue
+        print(name, file=selected)
+PYTHON
+tar -cJf "$out/runtime/ffmpeg-9.0.2.tar.xz" \
+    --exclude='tests/checkasm/*.[ch]' --exclude='tests/checkasm/*/*' \
+    --exclude=tiny_ssim.c --exclude=make_sunver.pl --exclude=t2h.pm --exclude=texi2pod.pl \
+    --exclude=target_dec_fate.sh --exclude='libswresample/tests/swresample.c' \
+    --exclude=flac_dsp_gpl.asm --exclude='macos_kperf.*' --exclude='libavutil/aarch64/crc.S' \
+    --exclude='libavcodec/aarch64/ac3dsp*' -T ../selected
+cp -R "$p/include"/lib{av,sw}* "$out/include/"
+shopt -s nullglob
+cp "$p/bin/ffmpeg" "$p/bin/ffprobe" "$p/lib/"lib{av,sw}*.[0-9].dylib "$p/lib/"lib{av,sw}*.[0-9][0-9].dylib "$out/runtime/"
+cd "$out/runtime"
+./ffmpeg -L 2>/dev/null | grep 'Lesser General Public'
+./ffmpeg -hide_banner -hwaccels | grep -x videotoolbox
+./ffprobe -version

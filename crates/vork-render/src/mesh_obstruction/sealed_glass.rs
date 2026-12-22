@@ -543,6 +543,7 @@ fn collect_emitters(
             size_y,
             energy,
             color,
+            temperature,
             ..
         } = &node.kind
         else {
@@ -553,7 +554,7 @@ fn collect_emitters(
             return None;
         }
         if !present(id)
-            || !powered(shape, *energy, *color)
+            || lights.evaluated_power(id, &node.name, shape, *energy, *color, *temperature).ok()? == [0.; 3]
             || crate::buffers::node_visibility_mask(nodes, id) & LIGHT_EVENTS == 0
         {
             continue;

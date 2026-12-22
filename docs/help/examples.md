@@ -12,7 +12,8 @@ Camera move — key the camera position while it tracks a fixed target.
 <!-- help-example camera -->
   vork render examples/quickstart/camera-move.json --profile examples/quickstart/preview.profile.json --at 0.625 --out camera.png
 <!-- /help-example -->
-Slang surface — bind an editable stripe program and pass material inputs.
+Stripes in std/previs — bind a Slang surface for the raster profile.
+For procedural surfaces, see vork help materials for material graphs.
 <!-- help-example stripes -->
   vork render examples/quickstart/striped-surface.json --profile examples/quickstart/preview.profile.json --out stripes.png
 <!-- /help-example -->

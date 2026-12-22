@@ -170,7 +170,26 @@ pub(crate) struct StagePrune {
     pub(crate) keep: fn(&mut SlangScene),
 }
 
-pub(crate) const STAGE_PRUNES: [StagePrune; 8] = [
+// Camera admission, visibility and film publication are separate kernels.
+// Prune surface rows in each consumer, including the camera refill path.
+const fn surface_outputs(stage: u32) -> StagePrune {
+    StagePrune { stage, define: "-DVORK_NO_SURFACE_PASSES",
+        needs: |scene, _| scene.surface_passes,
+        keep: |scene| scene.surface_passes = true }
+}
+
+pub(crate) const STAGE_PRUNES: [StagePrune; 19] = [
+    surface_outputs(crate::passes::path::MARKER_ADMIT_CAMERA),
+    surface_outputs(4), // miss
+    surface_outputs(5), // finish
+    surface_outputs(6), // reset
+    surface_outputs(7), // publish
+    surface_outputs(27), // opaque endpoint
+    surface_outputs(crate::passes::path::stages::FIRST_OUTPUTS_STAGE),
+    surface_outputs(SHADOW_STAGE),
+    surface_outputs(SHADOW_SHADING_STAGE),
+    surface_outputs(16), // attenuate connection
+    surface_outputs(MEDIUM_CONNECTION_STAGE),
     // Deferred spectral response: glass dispersion, pane connections, and
     // propagated flight resolve wavelengths after shading. Non-dispersive
     // curves never activate deferred_spectrum() and drop the spectral BSDF.
@@ -330,6 +349,7 @@ pub(crate) struct SlangScene {
     pub(crate) gltf_dielectric_specular: bool,
     /// No installed material can produce film, including secondary ray hits.
     pub(crate) surface_response: SurfaceResponse,
+    pub(crate) surface_ranges: Option<[u32; 2]>,
     /// One-based callable slots reached by ordinary, uncached material evaluation.
     pub(crate) direct_surface_slots: Vec<usize>,
     /// One-based authored program IDs reachable by shadow blocker, solid boundary,
@@ -355,6 +375,7 @@ pub(crate) struct SlangScene {
     pub(crate) path_field_sources: bool,
     pub(crate) path_photons: bool,
     pub(crate) path_aov_passes: bool,
+    pub(crate) surface_passes: bool,
     pub(crate) spectral: bool,
     pub(crate) dispersion_only: bool,
     pub(crate) triangle_flight: bool,
@@ -370,6 +391,7 @@ pub(crate) struct SlangScene {
     pub(crate) shadow_shade_active_slots: Option<std::collections::BTreeSet<u32>>,
     pub(crate) opaque_transport_surfaces: bool,
     pub(crate) shared_lamp_hits: bool,
+    pub(crate) face_images: bool,
     pub(crate) closest_filter_programs: std::collections::BTreeSet<u32>,
     pub(crate) shadow_filter_programs: std::collections::BTreeSet<u32>,
     /// Software raster interpolation must use the retained surface point before depth tests.
@@ -4225,6 +4247,7 @@ impl SlangScene {
             let bound=match row.launch {
                 Launch::Camera=>"(path_settings.propagation.z==PATH_MARKER_REFILL_CAMERA ? path_pixels[PATH_STREAM_REFILL_DISPATCH] : path_settings.metal_dispatch.z)".to_owned(),Launch::Image=>"path_image_size().x".to_owned(),Launch::CatcherCamera=>"path_pixels[PATH_CATCHER_DISPATCH]".to_owned(),Launch::Reset=>"path_settings.metal_dispatch.y".to_owned(),
                 Launch::StreamRefill=>"path_pixels[PATH_STREAM_REFILL_DISPATCH]".to_owned(),
+                Launch::Queue(_) if mode==SURFACE_STAGE=>"path_pixels[path_settings.metal_dispatch.x]".to_owned(),
                 Launch::Queue(word)=>{
                     let word=row.alias().and_then(|alias| Some((alias.marker, alias.queue_word()?))).map_or_else(||word.to_string(),
                         |(marker,alternate)|format!("(path_settings.propagation.z=={marker}u ? {alternate}u : {word}u)"));
@@ -4271,6 +4294,10 @@ impl SlangScene {
         let compile=|scene:&Self, inputs, main:&'static str, entry, source:&str| {
             if let Some(cancel) = cancel { cancel.check()?; }
             let stage_program = path_stage_program(main);
+            // A material can reconstruct the hit again for texture gradients.
+            // Use the same interpolation in its callable and inlined forms.
+            let surface_math = matches!(inputs, ShaderInputs::PathMaterialCallable)
+                || (stage_program && mode == AUTHORED_SURFACE_STAGE);
             let callable_table = metal_callable_table && main == "path_raygen";
             let code = scene.with_entry_inputs(metal, false, true,main,Some(source),entry,inputs,None,|modules,args,ids,inputs,mut transforms| {
                 // Keep the general shadow blocker's hit and optical routines out of
@@ -4285,6 +4312,14 @@ impl SlangScene {
                 let compiler=vork_slang::Compiler::discover();
                 let cache=|hash|target.disk_cache.path("path-stage",if main=="path_material" {2} else {1},hash);
                 let mut args=args.to_vec();
+                if !metal && surface_math {
+                    args.push("-DVORK_PRECISE_HIT_POSITION");
+                }
+                // The shared callable shell has no installed lamps. Use the
+                // owning scene for both raygen and its medium-leg callable.
+                if stage_program && self.face_images {
+                    args.push("-DVORK_FACE_IMAGES");
+                }
                 if stage_program && mode == AUTHORED_SURFACE_STAGE {
                     args.push("-DVORK_AUTHORED_SURFACE_STAGE");
                 }

@@ -171,7 +171,7 @@ const ROUND_HEADER: &[RoundField] = &[
     RoundField::Dispatch(&[
         "SHADOW_SHADE", "BOUNDARY", "COMMIT", "CAMERA_BOUNDARY", "ATTENUATE",
         "WALK", "WALK_EXIT", "SAMPLED_SOURCE", "LIT_RECEIVER", "OPAQUE_ENDPOINT",
-        "FIBRE", "FIRST_OUTPUT", "AUTHORED_SURFACE", "WALK_EXIT_AUTHORED",
+        "FIBRE", "FIRST_OUTPUT", "AUTHORED_SURFACE", "WALK_EXIT_AUTHORED", "BASE_SURFACE", "GENERAL_SURFACE",
     ]),
     RoundField::Dispatch(ROUND_MEDIUM),
     RoundField::Dispatch(ROUND_COMPUTE),
@@ -599,15 +599,16 @@ const UNIFORM: &[(&str, &str, &str)] = &[
     (
         "path_passes",
         "uint4",
-        "Path pass flags, lighting_base, variance_base|(denoise_guides_base<<16), extra_guides_base|(catcher_stride<<16).",
+        "Path pass flags with first world-space plane in high 16 bits, lighting_base, variance_base|(denoise_guides_base<<16), extra_guides_base|(catcher_stride<<16).",
     ),
     ("authored_flight", "uint4", ""),
-    ("receiver", "uint4", "Lamp RGB rows, World tap bound and reserved medium terms."),
+    ("receiver", "uint4", "Lamp RGB rows, World tap bound, reserved medium terms and lobe batch size."),
     (
         "material_aovs",
         "uint4",
         "Y is nonzero when no material writes AOVs.",
     ),
+    ("surface_tables", "uint4", "Material index and source UV directory in material_words (x), sample count plane (y) and mist start/depth (zw)."),
 ];
 
 pub fn uniform_rust() -> String {
@@ -704,6 +705,15 @@ const UNIFORM_FLAGS: &[(&str, u32, bool)] = &[
     ("PASS_VARIANCE", 1, false),
     ("PASS_DENOISE_GUIDES", 2, false),
     ("PASS_EXTRA_GUIDES", 3, false),
+    ("PASS_WORLD_NORMAL", 4, false),
+    ("PASS_POSITION", 5, false),
+    ("PASS_UV", 6, false),
+    ("PASS_AO", 9, false),
+    ("PASS_MIST", 10, false),
+    ("MIST_QUADRATIC", 11, false),
+    ("MIST_INVERSE_QUADRATIC", 12, false),
+    ("PASS_MATERIAL_INDEX", 8, false),
+    ("PASS_LOBE_COLORS", 7, false),
 ];
 
 fn uniform_flags(mut emit: impl FnMut(&str, u32)) {

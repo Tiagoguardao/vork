@@ -1,3 +1,4 @@
 {
-  "native_footage_reader": "nvdec:60"
+  "native_footage_reader": "nvdec:63",
+  "media_runtime": "vork-media-9.0.2"
 }

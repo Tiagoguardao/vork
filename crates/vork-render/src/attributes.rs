@@ -8,7 +8,7 @@ pub(crate) fn names(scene: &v2::Scene) -> Result<Vec<String>> {
     // installed layout, including custom coverage, displacement and AOV stages.
     let clay_bindings = scene.render.settings.object_grey
         .then(|| crate::programs::mesh_material_names(scene));
-    let names: std::collections::BTreeSet<_> = scene
+    let mut names: std::collections::BTreeSet<_> = scene
         .materials
         .iter()
         .filter(|(name, _)| clay_bindings.as_ref().is_none_or(|used| used.contains(*name)))
@@ -22,6 +22,16 @@ pub(crate) fn names(scene: &v2::Scene) -> Result<Vec<String>> {
         })
         .filter_map(|value| value.attribute_binding().map(|binding| binding.attribute.clone()))
         .collect();
+    for (name,material) in &scene.materials {
+        if let Some(graph) = &material.graph {
+            if clay_bindings.as_ref().is_some_and(|used| !used.contains(name)) { continue; }
+            for op in graph.dependencies() {
+                if let Some(v2::material_graph::Port::Literal(v2::Input::Token(attribute))) = op.ports.get("geomprop") {
+                    names.insert(attribute.clone());
+                }
+            }
+        }
+    }
     Ok(names.into_iter().collect())
 }
 

@@ -47,7 +47,7 @@ vork ask SCENE QUESTIONS|-                    Read values without rendering
 vork export SCENE --out ASSET.glb [--root NODE] [--at SECONDS]
 vork std FUNCTION JSON    JSON argument and result; '-' reads stdin
 vork setup                Install OpenVDB support, check GPU/tools and warm common pipelines
-vork setup --all          Warm all bundled programs, profiles and fixed pipelines, including Vulkan medium first outputs, without a shader time limit; then installs the OpenUSD reader (a failed download warns)
+vork setup --all          Warm all bundled programs, profiles and fixed pipelines, including Vulkan medium first outputs. Then install the OpenUSD reader (a failed download warns)
 vork setup --usd          Install only the OpenUSD reader for USD import; fails if it cannot
 vork setup --skip-warmup  Install OpenVDB support and check GPU/tools; --verbose shows raw encoder probes
 
@@ -137,7 +137,10 @@ Camera (type: camera) {
 
 Light (type: light) {
   color: RGB
+  emitter_shape: outward_sphere|two_sided_sphere|receiver_facing_disk; finite point and spot emitters; omitted uses profile default
   energy: number|null; sun W/m²; local W; environment multiplier
+  face_image: image-name|inline image|null; still image file filtering rectangle emission in scene-linear RGB
+  falloff_smooth: nonnegative squared scene distance = 0; local emission scales by d²/(d²+falloff_smooth) at sampled distance d
   lightgroup: string|null; [A-Za-z_][A-Za-z0-9_]* (not ungrouped); omit for lightgroup:ungrouped
   material: material-name|inline material|null; environment program; omitted = uniform color × energy radiance
   medium: material-name|inline material|null; environment only; authored medium program for world fog
@@ -165,6 +168,7 @@ Material {
   extinction_majorant: optional finite nonnegative extinction ceiling in inverse world metres; automatic when omitted
   geometries.geometries: mesh-node names; read-only geometry array at the program's canonical sample time
   geometry.geometry: mesh-node name; read-only geometry at the program's canonical sample time
+  graph: {nodes,surface}; excludes program and inputs
   inputs: {name: number|vector|bool|enum-token|{image}|{buffer}|{attribute}|{grid}|{aov}|{coverage}|{step}|{channel}|{geometry}} = {}
   lightgroup: string|null; [A-Za-z_][A-Za-z0-9_]* (not ungrouped); emitting surface/hair/medium materials; omit for lightgroup:ungrouped
   opacity: coverage|transmittance|null = null; null = coverage, transmittance for transmitting surfaces; coverage = occupied area fraction; transmittance = continuous attenuation by 1 - geometry_opacity; renderer chooses integration
@@ -189,6 +193,10 @@ Render {
   cryptomatte_levels: even integer 2..=16 = 6; Cryptomatte rank count per pixel (default 6, three RGBA EXR layers per matte type)
   duration: number|rational string = 125/12; seconds
   fps: number|rational string = 24; positive output frames/second
+  mist: distance mask settings for the std/path mist EXR pass = {}
+  mist.depth: distance in metres from clear to full mist, zero for a step = 25
+  mist.falloff: quadratic | linear | inverse_quadratic = quadratic
+  mist.start: nonnegative distance in metres where mist starts = 5
   motion_blur: MotionBlur|null = null; non-null enables; shutter in frames
   motion_blur.shutter: number = 0.5; frames
   resolution: uvec2 = [1920,1080]
@@ -205,7 +213,7 @@ Scene geometry: {std: NAME, ...options}; omit name: the table key or inline posi
 
 <!-- generated-shapes:end -->
 <!-- member scene.$schema -->
-Editor schema: "$schema": "https://raw.githubusercontent.com/voyager-so/vork/v0.9.4/packages/ts/scene.schema.json"
+Editor schema: "$schema": "https://raw.githubusercontent.com/voyager-so/vork/v0.9.5/packages/ts/scene.schema.json"
 The init command adds it. SDK writers preserve an explicit value. vork never fetches it; it does not affect rendering.
 <!-- /member -->
 

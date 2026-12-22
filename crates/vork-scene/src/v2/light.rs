@@ -12,6 +12,15 @@ pub enum LightShape {
     Ellipse,
     Environment,
 }
+/// Geometry of a finite point or spot emitter, as seen by the receiver.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EmitterShape {
+    OutwardSphere,
+    TwoSidedSphere,
+    ReceiverFacingDisk,
+}
+
 impl LightShape {
     /// Blender 5.2.1 Add Light: sun irradiance 1 W/m², local power 10 W; Background strength 1.
     pub fn default_energy(&self) -> f32 {

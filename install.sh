@@ -19,7 +19,7 @@ if [ "${1:-}" = --npm-engine ]; then
 fi
 repo=${VORK_REPO:-voyager-so/vork}
 # Default version is generated from Cargo.toml by scripts/sync-version.
-version=${VERSION:-0.9.4}
+version=${VERSION:-0.9.5}
 default_prefix=$HOME/.local
 prefix=${PREFIX:-"$default_prefix"}
 # POSIX shell literals for copy/paste, including embedded quotes and $/backticks.
@@ -815,9 +815,9 @@ check_destinations
 recover_install
 work=$(mktemp -d)
 fetch() {
-    curl -fL --connect-timeout 30 --speed-limit 1024 --speed-time 120 --retry 3 "$base/$1" -o "$work/$1" || {
+    curl -fL --connect-timeout 30 --max-time 5400 --speed-limit 1024 --speed-time 120 --retry 3 "$base/$1" -o "$work/$1" || {
         echo "Could not download $base/$1" >&2
-        echo "Nothing was installed. Check free space in $work, your connection (downloads stop after 120 seconds below 1 KiB/s), and that vork $version has this file: https://github.com/$repo/releases" >&2
+        echo "Nothing was installed. Check free space in $work, your connection (each attempt stops after 90 minutes or 120 seconds below 1 KiB/s), and that vork $version has this file: https://github.com/$repo/releases" >&2
         exit 1
     }
 }

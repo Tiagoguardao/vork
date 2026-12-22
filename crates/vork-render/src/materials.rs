@@ -3979,7 +3979,7 @@ fn pack_openpbr_values(
     attribute_names: Option<&[String]>,
     mut word: impl FnMut(&str) -> Result<u64>,
 ) -> Result<OpenPbrRecord> {
-    use ::vork_scene::v2::{Channel, ColorSpace, Factor, Input};
+    use ::vork_scene::v2::{Channel, Factor, Input};
     let mut b = RecordBuilder::openpbr();
     let default_material = ::vork_scene::v2::Material {
         program: "std/openpbr".into(),
@@ -3988,7 +3988,7 @@ fn pack_openpbr_values(
         priority: 0,
         extinction_majorant: None,
         opacity: None,
-        lightgroup: None,
+        graph: None, pass_index: None, lightgroup: None,
     };
     let material = match name {
         None => &default_material,
@@ -4081,15 +4081,8 @@ fn pack_openpbr_values(
             .images
             .get(image)
             .with_context(|| format!("material {name}: unknown image {image}"))?;
-        // The sRGB transfer applies to RGB only. Alpha is stored and sampled linearly.
-        let data_read = match image_def.color_space {
-            None => !image_def.is_srgb() || matches!(binding.channel, Some(Channel::A)),
-            Some(ColorSpace::Srgb) => matches!(binding.channel, Some(Channel::A)),
-            Some(ColorSpace::NonColor | ColorSpace::LinearRec709) => true,
-            _ => false,
-        };
         ensure!(
-            p.kind == OpenPbrKind::Color3 || data_read,
+            p.kind == OpenPbrKind::Color3 || image_def.supports_data_read(binding.channel.as_ref()),
             "material {name}: {input} reads data, so image {image} needs color_space \"Non-Color\""
         );
         let width = value_width(p.kind);
@@ -4198,6 +4191,23 @@ impl BindingSignature {
                 Ok((**installed == facts).then_some(BindingEdit { words, program_facts: None }))
             }
             Self::Program(program, installed, unit_alpha_words) => {
+                if let (Some(old), Some(new)) = (&before.graph, &next.materials[name].graph) {
+                    let path = format!("materials.{name}.graph");
+                    let old = old.lower(&path, &next.images).map_err(anyhow::Error::msg)?;
+                    let new = new.lower(&path, &next.images).map_err(anyhow::Error::msg)?;
+                    // Preserve the installed resource directory and every descriptor following it.
+                    // The stream can change shape if it fits the identical prefix exactly.
+                    let facts = crate::programs::ProgramFacts::from_graph(&new, program.capabilities);
+                    if !installed.same_transport(facts) || installed.emission_guide() != facts.emission_guide()
+                        || old.resources != new.resources || old.words.len() != new.words.len()
+                    {
+                        return Ok(None);
+                    }
+                    let mut words = installed_words(1 + old.words.len());
+                    if words.get(1..) != Some(old.words.as_slice()) { return Ok(None); }
+                    words[1..].copy_from_slice(&new.words);
+                    return Ok(Some(BindingEdit { words, program_facts: Some(facts) }));
+                }
                 // The caller verified resource selections. Buffer descriptors follow the
                 // reflected input prefix, so this write leaves their installed words intact.
                 let values = crate::programs::input_values(&next.materials[name])?;

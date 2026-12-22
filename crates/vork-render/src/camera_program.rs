@@ -746,7 +746,7 @@ pub(crate) fn transport(r: &Renderer, scene: &v2::Scene, base: &Path, initial_ti
         let name = placement.label();
         if non_rgb_unit_rays {
             if scene.render.settings.approximate_path_looks && check_aperture {
-                crate::raster_admission::warn("camera sensor, spectral or ray-weight programs", &name, "drawn with RGB unit-weight rays");
+                crate::raster_admission::warn_node("camera sensor, spectral or ray-weight programs", placement, "drawn with RGB unit-weight rays");
             } else { reasons.push(("camera sensor, spectral or ray-weight programs", name.clone())); }
         }
         let state=node.camera.as_ref().unwrap();
@@ -761,7 +761,7 @@ pub(crate) fn transport(r: &Renderer, scene: &v2::Scene, base: &Path, initial_ti
             let focus=if matches!(node.node.kind,NodeKind::Camera {focus_object:Some(_),..}) {None} else {Some(state.focus)};
             if p.program.aperture_possible(&programs::abi(),varying,aspect,focus)? {
                 if scene.render.settings.approximate_path_looks {
-                    crate::raster_admission::warn("physical aperture", &name, "rendered as a pinhole");
+                    crate::raster_admission::warn_node("physical aperture", placement, "rendered as a pinhole");
                 } else {
                     reasons.push(("a physical aperture outside previs", name));
                 }
@@ -793,6 +793,10 @@ pub(crate) fn spectral_requirements(r: &Renderer, scene: &v2::Scene, base: &Path
         let varying=dynamic.get(name).cloned().unwrap_or_default();
         if material.implementation() == vork_scene::v2::MaterialImplementation::OpenPbr {
             return Ok(if materials::openpbr_spectral(material, &varying) { DispersiveInterface } else { Rgb });
+        }
+        if let Some(graph) = &material.graph {
+            let graph = graph.lower(&format!("materials.{name}.graph"), &scene.images).map_err(anyhow::Error::msg)?;
+            return Ok(if graph.dispersive { DispersiveInterface } else { Rgb });
         }
         let surface_source = programs::SurfaceSource::material(material);
         let compiler = surface_source.compiler(scene, &vork_slang::Compiler::discover())?;
@@ -1075,6 +1079,10 @@ mod tests {
                 }
             };
             assert_eq!(installed.plan.effects.implicit,path);
+            if path && !crate::proofs::Group::Coverage.disabled() {
+                assert_eq!(installed.pipelines.shader.native_triangle_closest(), crate::plan::EffectPlan::hardware_metal_rt(&r),
+                    "uncalibrated cameras need control passes but add no geometric primitives");
+            }
             let mut slot=installed.create_frame_slot(&r,ReadbackPrecision::Float)?;
             slot.submit_outputs(&installed,&r,0.,ReadbackOutputs {float:FloatOutputs {color:true,..Default::default()},..Default::default()})?;
             assert!(slot.collect(&r)?.linear_rgba.unwrap().iter().flatten().all(|v|v.is_finite()));

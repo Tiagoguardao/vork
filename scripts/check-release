@@ -222,6 +222,15 @@ def Mesh "Asset" (
         if a.usd_only:
             raise SystemExit(0)
     check_take_export(binary, root, env)
+    if platform == 'linux-x64':
+        media = package / 'vork-media'
+        subprocess.run([media / 'ffprobe', '-version'], cwd=root, env=env, check=True)
+        decoders = subprocess.check_output([media / 'ffmpeg', '-hide_banner', '-decoders'],
+                                           cwd=root, env=env, text=True)
+        names = {fields[1] for line in decoders.splitlines() if len(fields := line.split()) >= 2}
+        missing = {'libvpx', 'libvpx-vp9', 'libdav1d'} - names
+        if missing:
+            p.error(f'missing packaged footage decoders: {sorted(missing)}')
     verify_native_executables(package, platform)
     # Validate the installed immutable assets against the exact installed binary.
     from shader_bundle import package as verify_shaders

@@ -59,13 +59,32 @@ impl EffectPlan {
             && outputs.is_none_or(|o| o.controls() || (!self.path && (o.beauty || o.aovs || o.catcher)))
     }
 
+    // Metal also supports ray queries on older families through software.
+    // Keep their existing traversal and watchdog workload unchanged.
+    pub(crate) fn hardware_metal_rt(_renderer: &Renderer) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            use objc2_metal::{MTLDevice, MTLGPUFamily};
+            // SAFETY: only query capabilities while the device guard is held.
+            unsafe { _renderer.device.as_hal::<wgpu::hal::api::Metal>() }
+                .is_some_and(|hal| hal.raw_device().supportsFamily(MTLGPUFamily::Apple9))
+        }
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
+    pub(crate) fn implicit_geometry(scene: &Scene) -> bool {
+        crate::splats::present(scene)
+            || scene.geometry.values().any(|g| matches!(g.topology, vork_scene::v2::Topology::Implicit))
+    }
+
     pub(crate) fn for_scene(scene: &Scene) -> Self {
         let integrator = &scene.render.settings.integrator;
         let indirect = integrator.indirect().is_some();
         let ray_indirect = crate::rt::ray_indirect(scene);
         let features = Self {
             path: integrator.is_path(),
-            implicit: crate::splats::present(scene) || scene.geometry.values().any(|g|matches!(g.topology,vork_scene::v2::Topology::Implicit)),
+            implicit: Self::implicit_geometry(scene),
             indirect,
             ray_indirect,
             studio_contact: scene.render.settings.studio_contact_enabled(),
@@ -238,7 +257,7 @@ impl ScenePlan {
         Self {
             exposure_samples,
             visibility_samples,
-            samples,
+            samples: samples + 2 * u64::from(effects.outputs.is_some_and(|o| o.vector)),
             aovs: !render.aovs.is_empty(),
             crypto: false,
             decoupled: !effects.path,

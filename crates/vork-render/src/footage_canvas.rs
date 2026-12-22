@@ -21,7 +21,7 @@ const RGBA_FILTER: &str = "format=rgba64le,lutrgb=r=round(val/257)*256:g=round(v
 
 fn canvas_filter(opaque: bool) -> &'static str {
     if opaque
-        && vork_inputs::tool_output("ffmpeg", &["-hide_banner", "-filters"])
+        && vork_media::decoder_output(&["-hide_banner", "-filters"])
             .is_ok_and(|output| {
                 output.status.success()
                     && String::from_utf8_lossy(&output.stdout)

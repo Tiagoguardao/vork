@@ -17,7 +17,7 @@ enum SeekStamp {
     InputFilter,
 }
 fn probe_seek_stamp() -> Option<SeekStamp> {
-    let list = vork_inputs::tool_output("ffmpeg", &["-bsfs"]).ok()?;
+    let list = vork_media::decoder_output(&["-bsfs"]).ok()?;
     if !list.status.success() {
         return None;
     }

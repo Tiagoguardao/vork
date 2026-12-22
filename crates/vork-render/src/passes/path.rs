@@ -15,13 +15,13 @@ mod path_queue_tail {
     include!(concat!(env!("OUT_DIR"), "/path_queue_tail.rs"));
 }
 use path_queue_tail as layout;
-pub(crate) use path_queue_tail::{BUILTIN_SURFACE_WIDTH, MARKER_RECORD_LIT};
+pub(crate) use path_queue_tail::{BUILTIN_SURFACE_WIDTH, MARKER_ADMIT_CAMERA, MARKER_RECORD_LIT};
 mod pool;
 pub(crate) mod stages;
 use stages::{Launch, PathStage};
 
 include!(concat!(env!("OUT_DIR"), "/path_uniform.rs"));
-const _: () = assert!(std::mem::size_of::<PathUniform>() == if cfg!(target_os="macos") {320} else {304});
+const _: () = assert!(std::mem::size_of::<PathUniform>() == if cfg!(target_os="macos") {336} else {320});
 
 /// Open-lighting record before the variable-length visibility contributions.
 /// The trailing direction exists only when an installed lit program reads it.
@@ -202,11 +202,18 @@ fn triangles(indices: &[u32]) -> impl Iterator<Item = [u32; 3]> + '_ {
     indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]])
 }
 
+#[derive(Clone)]
 struct BoundaryRange<'a> {
     geometry: &'a crate::geometry::Geometry,
     start: usize,
     end: usize,
     deform: bool,
+    transmitting: bool,
+    unknown: bool,
+    possible_glass: bool,
+    static_for_diagnostics: bool,
+    authored_mesh: bool,
+    authored_positions: Option<&'a [[f32; 3]]>,
 }
 
 type BoundaryRangeKey = (usize, usize, usize, bool);
@@ -221,125 +228,88 @@ impl<'a> BoundaryRange<'a> {
         let start = draw.primitive_start as usize * 3;
         let end = start + draw.count as usize;
         geometry.indices.get(start..end)?;
-        Some(BoundaryRange { geometry, start, end, deform })
+        // A deformation binding retains the indexed base mesh. Its winding
+        // is an authored property even when a skin or morph changes the pose.
+        let base_mesh = !draw.computed && draw.deform.is_some();
+        let authored_positions = draw.deform.as_ref().and_then(|d| d.diagnostic_positions.as_deref())
+            .map(Vec::as_slice).filter(|p| p.len() == geometry.vertices.len());
+        Some(BoundaryRange { geometry, start, end, deform, unknown: false, possible_glass: false, transmitting: false,
+            static_for_diagnostics: !deform || base_mesh, authored_mesh: !draw.computed, authored_positions })
+    }
+
+    fn position(&self, index: u32) -> [f32;3] {
+        self.authored_positions.map_or_else(|| self.geometry.vertices[index as usize].POSITION, |p| p[index as usize])
+    }
+
+    fn weld_address(&self) -> usize {
+        self.authored_positions.map_or_else(|| self.key().0, |p| p.as_ptr().addr())
     }
 
     fn triangles(&self) -> impl Iterator<Item = [u32; 3]> + use<'a> {
         triangles(&self.geometry.indices[self.start..self.end])
     }
 
-    fn welded_triangles<'w>(&self, welds: &'w std::collections::HashMap<usize, Vec<[u32; 3]>>)
-        -> impl Iterator<Item = [(usize, [u32; 3]); 3]> + use<'a, 'w>
-    {
-        let address = self.key().0;
-        let deform = self.deform;
-        self.triangles().map(move |triangle| triangle.map(|index| {
-            // Deformation can open a split seam. Its indices remain local.
-            if deform { (address, [index, 0, 0]) }
-            else { (0, welds[&address][index as usize]) }
-        }))
-    }
 }
-
-#[derive(Clone)]
-pub(crate) enum SolidClosure {
-    Closed,
-    Open(std::rc::Rc<[BoundaryRangeKey]>),
-    Unproven,
-}
-
-impl SolidClosure {
-    pub(crate) fn open_on(&self, draw: &install::Draw) -> bool {
-        let Self::Open(ranges) = self else { return false; };
-        BoundaryRange::for_draw(draw, false).is_some_and(|range| ranges.binary_search(&range.key()).is_ok())
-    }
-}
-
-fn boundary_closure(ranges: &[BoundaryRange<'_>], welds: &mut std::collections::HashMap<usize, Vec<[u32; 3]>>) -> SolidClosure {
-    // Authored indices are local to one geometry. Check them before looking
-    // for attribute splits in static geometry.
-    if ranges.chunk_by(|a, b| std::ptr::eq(a.geometry, b.geometry))
-        .all(|group| closed_edges(group.iter().flat_map(BoundaryRange::triangles)))
-    {
-        return SolidClosure::Closed;
-    }
-    for range in ranges.iter().filter(|range| !range.deform) {
-        welds.entry(range.key().0).or_insert_with(|| {
-            // The proof describes the rendered boundary. A tolerance would
-            // seal real gaps in the proof while leaving them in the geometry.
-            range.geometry.vertices.iter().map(|v| crate::geometry::weld_key(v.POSITION)).collect()
-        });
-    }
-    let welds = &*welds;
-    let (edges, collapsed) = crate::geometry::triangle_edge_uses(ranges.iter().flat_map(|range| range.welded_triangles(welds)));
-    if !collapsed && edges.values().all(|&uses| uses == (2, 0)) {
-        SolidClosure::Closed
-    } else if ranges.iter().all(|range| !range.deform) && edges.values().any(|&(count, _)| count == 1) {
-        // A single incident face is evidence of an opening. An inconsistent
-        // winding or a seam that may move independently only defeats the proof.
-        if ranges.len() == 1 {
-            return SolidClosure::Open([ranges[0].key()].into());
-        }
-        // Follow shared edges from each opening. A disconnected opaque part
-        // (for example a key legend) cannot make a closed glass part open.
-        let mut adjacent = std::collections::HashMap::<_, Vec<usize>>::new();
-        let mut faces = Vec::new();
-        let mut queue = Vec::new();
-        for (range_id, range) in ranges.iter().enumerate() {
-            for [a,b,c] in range.welded_triangles(welds).filter(|[a,b,c]| a != b && b != c && a != c) {
-                let face_edges = [[a,b], [b,c], [c,a]].map(|mut edge| { edge.sort_unstable(); edge });
-                let face = faces.len();
-                if face_edges.iter().any(|edge| edges[edge].0 == 1) { queue.push(face); }
-                for edge in face_edges { adjacent.entry(edge).or_default().push(face); }
-                faces.push((range_id, face_edges));
-            }
-        }
-        let mut open = vec![false; ranges.len()];
-        let mut visited = vec![false; faces.len()];
-        while let Some(face) = queue.pop() {
-            if std::mem::replace(&mut visited[face], true) { continue; }
-            let (range, face_edges) = faces[face];
-            open[range] = true;
-            for edge in face_edges {
-                if let Some(neighbors) = adjacent.remove(&edge) { queue.extend(neighbors); }
-            }
-        }
-        SolidClosure::Open(ranges.iter().zip(open).filter(|(_, open)| *open).map(|(range, _)| range.key()).collect())
-    } else {
-        SolidClosure::Unproven
-    }
-}
+mod solid_closure;
+use solid_closure::boundary_closure;
+pub(crate) use solid_closure::{OpenEdges, SolidClosure};
 
 /// Closure belongs to the owning mesh instance regardless of which material
 /// group caused it to be tracked. The proof follows the root as rows are regrouped.
-pub(crate) fn prove_solid_closure(solids: &Solids, draws: &[install::Draw], roots: &[install::MeshRoot], moving_positions: impl Fn(&install::Draw, usize) -> Option<bool>) -> Vec<SolidClosure> {
+pub(crate) fn prove_solid_closure(solids: &Solids, draws: &[install::Draw], roots: &[install::MeshRoot], known_glass: impl Fn(&install::Draw) -> (bool,bool), moving_positions: impl Fn(&install::Draw, usize) -> Option<bool>) -> Vec<SolidClosure> {
     if solids.count == 0 { return Vec::new(); }
     let mut ranges: Vec<_> = (0..solids.count).map(|_| Vec::new()).collect();
     let mut unknown = vec![false; solids.count as usize];
+    let mut missing = vec![false; solids.count as usize];
     for draw in draws {
         let mut owners: Vec<_> = draw.instances.clone()
             .filter_map(|row| solids.owners.get(row as usize).copied().filter(|&id| id != u32::MAX))
             .collect();
         owners.sort_unstable();
         owners.dedup();
+        if owners.is_empty() { continue; }
+        let (transmitting, possible_glass) = known_glass(draw);
         for owner in owners {
             let id = owner as usize;
-            if let Some(range) = moving_positions(draw, roots[draw.object as usize].node)
-                .and_then(|deform| BoundaryRange::for_draw(draw, deform))
-            {
+            let moving = moving_positions(draw, roots[draw.object as usize].node);
+            unknown[id] |= moving.is_none();
+            if let Some(mut range) = BoundaryRange::for_draw(draw, moving.unwrap_or(true)) {
+                range.transmitting = transmitting;
+                range.possible_glass = possible_glass;
+                range.unknown = moving.is_none();
+                range.static_for_diagnostics &= moving.is_some();
                 ranges[id].push(range);
             } else {
-                unknown[id] = true;
+                missing[id] = true;
             }
         }
     }
+    // Deduplicate instances before scheduling topology work. Scatter results in
+    // owner order so missing ranges and motion remain properties of each owner.
+    use rayon::prelude::*;
     let mut cache = std::collections::HashMap::new();
+    let mut unique = Vec::new();
     let mut welds = std::collections::HashMap::new();
-    ranges.iter_mut().zip(unknown).map(|(ranges, unknown)| {
-        if unknown { return SolidClosure::Unproven; }
+    for ranges in &mut ranges {
         ranges.sort_unstable_by_key(BoundaryRange::key);
-        let key: Vec<_> = ranges.iter().map(BoundaryRange::key).collect();
-        cache.entry(key).or_insert_with(|| boundary_closure(ranges, &mut welds)).clone()
+    }
+    let owners: Vec<_> = ranges.iter().map(|ranges| {
+        let key: Vec<_> = ranges.iter().map(|range| (range.key(), range.weld_address(), range.transmitting, range.unknown, range.possible_glass, range.static_for_diagnostics, range.authored_mesh)).collect();
+        *cache.entry(key).or_insert_with(|| {
+            for range in ranges.iter() {
+                welds.entry(range.weld_address()).or_default();
+            }
+            unique.push(ranges.as_slice());
+            unique.len() - 1
+        })
+    }).collect();
+    let proofs: Vec<_> = unique.into_par_iter()
+        .map(|ranges| boundary_closure(ranges, &welds)).collect();
+    owners.into_iter().zip(unknown).zip(missing).map(|((index, unknown), missing)| {
+        let mut proof = proofs[index].clone();
+        proof.closed &= !unknown && !missing;
+        proof.missing_ranges = missing;
+        proof
     }).collect()
 }
 
@@ -1957,7 +1927,7 @@ pub(crate) fn warm_engine_jobs(r: &Renderer, jobs: &[WarmJob], checkpoint: bool)
         "setup path configurations need one material table capacity");
     trace(r, first, Some((jobs, checkpoint)), &crate::programs::Programs::default(),
         TraceLayout::for_device(&r.device).map_err(anyhow::Error::msg)?, None,
-        StageQueues { sort_surfaces:true, authored_surface:true, photons:true, propagation:false, medium:false, first_outputs:None, mesh_sources:true, deferred_mesh_sources:true, fields:true, field_emitters:true, volume_emitters:true, camera_boundary: true, solid: true, boundary_contact: true, weight_arrivals:true, measure_optics:true, thickness: true, walk: true, shadow_shade: true, physical_hair:true, lit_receivers:true, lit_visibility:true, opaque_endpoints:true, authored_queries:true })?;
+        StageQueues { sort_surfaces:true, authored_surface:true, photons:true, propagation:false, medium:false, skip_first_stage:false, deferred_first:None, first_outputs:None, mesh_sources:true, deferred_mesh_sources:true, fields:true, field_emitters:true, volume_emitters:true, camera_boundary: true, solid: true, boundary_contact: true, weight_arrivals:true, measure_optics:true, thickness: true, walk: true, shadow_shade: true, physical_hair:true, lit_receivers:true, lit_visibility:true, opaque_endpoints:true, authored_queries:true })?;
     r.errors.check()
 }
 #[cfg(any(target_os="macos", test))]
@@ -2087,6 +2057,9 @@ pub(crate) struct StageQueues {
     pub(crate) photons: bool,
     pub(crate) propagation: bool,
     pub(crate) medium: bool,
+    pub(crate) skip_first_stage: bool,
+    /// Alternate first-hit consumer for the retained session. Never dispatched.
+    pub(crate) deferred_first: Option<u32>,
     pub(crate) first_outputs: Option<MediumFirstOutputs>,
     pub(crate) fields: bool,
     pub(crate) field_emitters: bool,
@@ -2115,7 +2088,7 @@ impl StageQueues {
 
     pub(crate) fn plan_first_outputs(&mut self, needs_medium_outputs: bool,
         triangle_guides: bool, opaque_surfaces: impl FnOnce() -> bool) {
-        self.first_outputs = (self.medium && needs_medium_outputs).then(|| {
+        let replay = self.medium.then(|| {
             if crate::proofs::Group::Coverage.disabled() || self.fields || self.propagation {
                 MediumFirstOutputs::Coverage
             } else if !self.tracks_optics() && opaque_surfaces() {
@@ -2126,6 +2099,12 @@ impl StageQueues {
                 MediumFirstOutputs::Coverage
             }
         });
+        self.first_outputs = replay.filter(|_| needs_medium_outputs);
+        self.deferred_first = match (self.first_outputs, replay) {
+            (None, Some(stage)) => Some(stage as u32),
+            (None, None) if self.skip_first_stage => Some(stages::FIRST_OUTPUTS_STAGE),
+            _ => None,
+        };
     }
 
     // Both coverage walkers can retain a second interior row while the
@@ -2152,6 +2131,7 @@ impl StageQueues {
 
     fn reachable(self, mode: u32) -> bool {
         match mode {
+            stages::FIRST_OUTPUTS_STAGE => !self.skip_first_stage,
             crate::slang_forward::AUTHORED_SURFACE_STAGE => self.authored_surface,
             crate::slang_forward::PHOTON_SURFACE_STAGE | crate::slang_forward::PHOTON_GATHER_STAGE => self.photons,
             layout::MARKER_WALK_EXIT_PHOTON_GATHER => self.photons && self.walk,
@@ -2185,6 +2165,8 @@ impl StageQueues {
 }
 
 pub(crate) struct Trace {
+    /// Own the optional compiler ticket until the retained trace is replaced.
+    deferred_output: Option<crate::pipelines::Drawn<()>>,
     /// Live paths can hold dielectric interiors in the spill arena (the install has solids that can overlap).
     pub(crate) interiors: bool,
     builtin_compute: bool,
@@ -2208,6 +2190,7 @@ pub(crate) struct Trace {
     metal_launch: metal::Indirect,
     bank: Option<CallableBank>,
     executable: crate::graph::TraceVariant,
+    base_range: Option<([u32; 2], crate::graph::TraceVariant)>,
     stages: Vec<(u32,crate::graph::TraceVariant)>,
     max_invocations: u32,
     reflecting_lit: bool,
@@ -2293,6 +2276,14 @@ impl SlotBound {
     pub(crate) fn live(self, pixels: u64) -> u64 {
         u64::from(self.dispatch).min(pixels.saturating_mul(u64::from(self.batch_for(pixels))))
     }
+}
+
+// The camera queue refills at one quarter of capacity (path_stages.slang).
+// Aim to keep a full dispatch at that point. Apple recommends 1K–2K
+// threads per core for complex kernels (WWDC22, session 10159).
+fn medium_slots(local: u32, limit: u32, shader_cores: Option<u32>) -> u32 {
+    let refill = shader_cores.unwrap_or(0).saturating_mul(2048);
+    local.max(refill.saturating_mul(4)).min(limit)
 }
 
 fn transport_limit(samples: u32, photons: bool) -> u32 {
@@ -3392,6 +3383,46 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
     let inline_first_guides = slang_forward::PathTarget::new(r).inline_first_guides() && !scene.spectral;
     let has_aovs = scene.aov_count > 0 && programs.writes_aovs();
     let mut remaining: Vec<_> = queues.stages(scene.medium.is_some()).collect();
+    let deferred_output = queues.deferred_first.and_then(|shader| {
+        let renderer = options.filter(|o| keep_bank && !o.provisional_shaders)
+            .and_then(|o| o.renderer_arc.as_ref())?;
+        let mut queues = queues;
+        queues.skip_first_stage = false;
+        queues.first_outputs = MediumFirstOutputs::from_stage(shader);
+        let scene = scene.clone();
+        let programs = programs.callable_bank();
+        let layout = layout.clone();
+        #[cfg(target_os="macos")]
+        let capacity = material_capacity;
+        let r = renderer.clone();
+        Some(crate::pipelines::Drawn::after_first_submit((), &renderer.compiler, shader,
+            vork_limits::compiler::PATH_DRIVER_WORKING_SET, move |_, mut permit, _| {
+                // Admission already puts required stages first. Inherit worker QoS
+                // so a subsequent foreground install cannot outrun this build.
+                permit.use_per_call_admission();
+                let mode = stages::FIRST_OUTPUTS_STAGE;
+                let flight = PathStage::of(mode).flight.uses(queues.propagation);
+                let inline = slang_forward::PathTarget::new(&r).inline_first_guides() && !scene.spectral;
+                let mut code = scene.path_stage_code(&r, &programs, shader, flight, None)?;
+                mask_stage_units(&scene, &programs, queues, inline, mode, shader, &mut code);
+                #[cfg(target_os="macos")]
+                metal::pipeline(&r, &layout, &scene, shader, metal_active_code(&scene, shader, &code), capacity, false)?;
+                #[cfg(not(target_os="macos"))]
+                vulkan_stage(&r, &scene, &programs, &layout, key, mode, shader, &code, flight, false)?;
+                Ok(())
+            }))
+    });
+    // Surface and both stage queues run concurrently. Submit one optional
+    // job only when all required stages have a worker. If compiler capacity
+    // is busy, the retained ticket wakes on admission without blocking setup.
+    let pending = std::sync::atomic::AtomicUsize::new(remaining.len());
+    let started = || {
+        if let Some(job) = &deferred_output
+            && pending.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) == 1
+        {
+            job.submitted();
+        }
+    };
     let surface_index = remaining.iter().position(|stage| stage.0 == slang_forward::SURFACE_STAGE).expect("surface engine");
     let surface = remaining.remove(surface_index);
     let surface_mode = surface.0;
@@ -3509,6 +3540,7 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
         let program_cache = crate::programs::install_cache::current();
         let warning_collector = crate::warnings::Collector::current();
         let build_with_bank = |stage: &(u32, u32, bool), bank_source: Option<&(u32, Vec<StageCode>)>| -> Result<_> {
+            started();
             let mode = stage.0;
             let mut code = if let Some((seed_mode, seed_code)) = bank_source && mode == *seed_mode {
                 seed_code.clone()
@@ -3531,6 +3563,7 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
                 let _cache = crate::programs::install_cache::enter(program_cache.clone());
                 let _warning_scope = warning_collector.as_ref().map(|c| c.enter());
                 crate::warnings::Notices::defer(|| -> Result<_> {
+                    started();
                     let surface_code = stage_code(surface, None)?;
                     // Keep Vulkan compute dispatch enabled for the remaining compute
                     // stages even when SURFACE_STAGE itself routes through raygen (e.g.
@@ -3612,6 +3645,45 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
             Ok((builtin_compute, (executable, limit), built, bank_source))
         })?
     };
+    // Start with general shading and compile Base after the first submission.
+    // A provisional replacement already builds on a worker without a renderer
+    // handle, so finish its Base pipeline there before publishing the trace.
+    #[cfg(target_os="macos")]
+    let base_range = if let Some(starts) = scene.surface_ranges
+        && queues.sort_surfaces && !queues.propagation && !programs.has_reflecting_lit()
+        && !r.noop() && !r.check_only()
+    {
+        let mut base = scene.clone();
+        base.surface_response = slang_forward::SurfaceResponse::Base;
+        let programs = programs.callable_bank();
+        let layout = layout.clone();
+        let build = move |renderer: &Renderer, cancel: Option<&crate::pipelines::VariantCancel>| {
+            let code = base.path_stage_code(renderer, &programs, surface_mode, false, None)?;
+            if let Some(cancel) = cancel { cancel.check()?; }
+            let active = metal_active_code(&base, surface_mode, &code);
+            metal::pipeline(renderer, &layout, &base, surface_mode, active, material_capacity, false)
+        };
+        if let Some(renderer) = options.and_then(|o| o.renderer_arc.clone()) {
+            let pipeline = crate::pipelines::Drawn::after_first_submit(
+                executable.current(false).clone(), &r.compiler, surface_mode,
+                vork_limits::compiler::PATH_DRIVER_WORKING_SET, move |_, mut permit, cancel| {
+                    cancel.check()?;
+                    permit.use_per_call_admission();
+                    Ok(build(&renderer, Some(&cancel))?.current(false).clone())
+                });
+            Some((starts, pipeline))
+        } else {
+            match build(r, None) {
+                Ok(pipeline) => Some((starts, pipeline)),
+                Err(error) => {
+                    crate::warnings::diagnostic(&format!("Metal Base specialization failed, using general shading: {error:#}"));
+                    None
+                }
+            }
+        }
+    } else { None };
+    #[cfg(not(target_os="macos"))]
+    let base_range = None;
     let mut stages = Vec::with_capacity(built.len());
     let mut saved_code = Vec::new();
     for (stage, limit, saved) in built {
@@ -3632,7 +3704,7 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
     // consumes a scatter bounce. Other transport routes keep the full budget.
     let opaque_triangle_paths = scene.opaque_transport_surfaces && !queues.solid
         && !queues.propagation && !queues.walk && !queues.lit_receivers;
-    Ok(Some(Trace {interiors: false, builtin_compute, #[cfg(any(target_os="linux",target_os="windows"))] blackwell_vulkan: slang_forward::nvidia_blackwell_vulkan(&r.adapter_info), boundary_compute: builtin_compute && scene.boundary_compute, pane_connection: scene.pane_connection, thin_sheet_connection: scene.thin_sheet_connection, shared_lamp_hits: scene.shared_lamp_hits, opaque_triangle_paths,#[cfg(target_os="macos")] metal_launch,segment_light_terms,writes_aovs: programs.writes_aovs(),camera_environment_slot,propagation_slot,medium_leg_slot,procedural_hits:scene.procedural_hits,queues,lit_lobes:programs.lit_receiver_lobes(),lit_receiver_words:LitReceiver::words(programs.has_lit_direction()),reflecting_lit:programs.has_reflecting_lit(),bank,max_invocations,executable,stages,globals,material,hits}))
+    Ok(Some(Trace {base_range,deferred_output, interiors: false, builtin_compute, #[cfg(any(target_os="linux",target_os="windows"))] blackwell_vulkan: slang_forward::nvidia_blackwell_vulkan(&r.adapter_info), boundary_compute: builtin_compute && scene.boundary_compute, pane_connection: scene.pane_connection, thin_sheet_connection: scene.thin_sheet_connection, shared_lamp_hits: scene.shared_lamp_hits, opaque_triangle_paths,#[cfg(target_os="macos")] metal_launch,segment_light_terms,writes_aovs: programs.writes_aovs(),camera_environment_slot,propagation_slot,medium_leg_slot,procedural_hits:scene.procedural_hits,queues,lit_lobes:programs.lit_receiver_lobes(),lit_receiver_words:LitReceiver::words(programs.has_lit_direction()),reflecting_lit:programs.has_reflecting_lit(),bank,max_invocations,executable,stages,globals,material,hits}))
 }
 
 #[cfg(any(target_os="linux",target_os="windows"))]
@@ -3702,7 +3774,7 @@ impl Pipeline {
     /// whole frame or sample batch so swaps never split a tile or wavefront.
     pub(crate) fn ready_stage_mask(&self) -> u64 {
         let mut mask = !0u64;
-        if !self.trace.executable.ready() {
+        if !self.trace.executable.ready() || self.trace.base_range.as_ref().is_some_and(|(_, base)| !base.ready()) {
             mask &= !1u64;
         }
         for &(mode, ref stage) in &self.trace.stages {
@@ -3720,6 +3792,8 @@ impl Pipeline {
         let Some(bank) = &trace.bank else { return Ok(None) };
         let mut programs = bank.programs.clone();
         let Some(slots) = programs.replace_surface(old, new) else { return Ok(None) };
+        // A changed writer set can require a different replay stage and callable mask.
+        if bank.scene.aov_count != 0 && programs.writes_aovs() != trace.writes_aovs { return Ok(None); }
         let mut scene = bank.scene.clone();
         scene.installed_inputs = crate::programs::session_inputs::current();
         scene.revision_files = vork_slang::RevisionFiles::current();
@@ -3833,7 +3907,9 @@ impl Pipeline {
 
     pub(crate) fn adaptive(&self)->bool {self.adaptive}
     fn variants(&self) -> impl Iterator<Item = &crate::graph::TraceVariant> {
-        std::iter::once(&self.trace.executable).chain(self.trace.stages.iter().map(|(_, stage)| stage))
+        std::iter::once(&self.trace.executable)
+            .chain(self.trace.base_range.iter().map(|(_, stage)| stage))
+            .chain(self.trace.stages.iter().map(|(_, stage)| stage))
     }
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn published_distinct_surface(&self) -> bool {
@@ -3878,6 +3954,9 @@ impl Pipeline {
         usize::from(self.provisional_real.as_ref().is_some_and(|d| d.pending()))
     }
     pub(crate) fn check_deferred_shaders(&self) -> Result<()> {
+        if let Some(job) = &self.trace.deferred_output {
+            job.check()?;
+        }
         if let Some(pending) = &self.provisional_real {
             pending.check()?;
         }
@@ -3975,12 +4054,13 @@ pub(crate) fn catcher_scratch_stride(
     lighting: bool,
     variance: bool,
     extra_guides: bool,
+    surface_vectors: u32,
 ) -> u32 {
     (if has_catchers { 3 } else { 0 })
         + light_group_count
-        + (if lighting { 12 } else { 0 })
+        + (if lighting { 13 } else { 0 })
         + (if variance { 2 } else { 0 })
-        + (if extra_guides { 4 } else { 0 })
+        + (if extra_guides { 4 } else { 0 }) + surface_vectors
 }
 
 /// Resolution-, sample-, and spectrum-aware photon emission target: 128K at
@@ -4046,22 +4126,32 @@ fn reserve_photons(reference: u32, minimum_capacity: impl FnOnce() -> u32) -> an
     Ok(1)
 }
 
-fn needs_first_outputs_stage(
-    first_outputs: bool,
-    inline_first_guides: bool,
-    spectral_active: bool,
-    aovs: u32,
-    has_authored_materials: bool,
-    medium: bool,
-    catcher_film: bool,
-    crypto_sample: u32,
-) -> bool {
-    first_outputs
-        && (!inline_first_guides
-            || spectral_active
-            || (aovs != 0 && (has_authored_materials || medium))
-            || catcher_film
-            || crypto_sample != 0)
+/// Allocation uses the union of view dependencies. Recording narrows it to
+/// the current view. Only material AOVs and Cryptomatte require camera replay.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FirstOutputs {
+    pub(crate) guides: bool,
+    pub(crate) authored: bool,
+    pub(crate) crypto: bool,
+}
+
+impl FirstOutputs {
+    pub(crate) fn surface_guides(deps: crate::compositor::Dependencies) -> bool {
+        deps.extra_guides || deps.mist || deps.world_normal || deps.uv
+            || deps.ao || deps.lobe_colors || deps.position
+    }
+
+    pub(crate) fn replay(self) -> bool {
+        self.authored || self.crypto
+    }
+
+    fn requested(self) -> bool {
+        self.guides || self.replay()
+    }
+
+    pub(crate) fn stage(self, inline: bool, spectral: bool, catcher: bool) -> bool {
+        self.replay() || (self.guides && (!inline || spectral || catcher))
+    }
 }
 
 fn photon_stage_first_outputs(
@@ -4141,9 +4231,10 @@ pub(crate) fn record(
     recorder: &mut crate::graph::Recorder,
     view: &crate::views::ViewDesc,
     outputs: crate::compositor::Dependencies,
+    position_only: bool,
 ) -> Result<()> {
     if !s.graph.runs(crate::graph::Pass::Path) {return Ok(());}
-    let guides=controls.denoising_guides.as_ref();
+    let guides=controls.denoising_guides.as_ref().filter(|_| !position_only);
     let render=match &view.kind {crate::views::ViewKind::Image {render,..}=>&render.settings,_=>&s.render};
     let quality = if let Some(path) = render.settings.integrator.path() {
         &path.quality
@@ -4162,7 +4253,7 @@ pub(crate) fn record(
         crate::views::ViewKind::Image { render, .. } => render.exposure_samples,
         _ => crate::plan::sampling_counts(render, true).0,
     };
-    let adaptive = retained.adaptive && adaptive_pilot(samples as usize).is_some();
+    let adaptive = !position_only && retained.adaptive && adaptive_pilot(samples as usize).is_some();
     let random_walk = retained.random_walk && retained.trace.queues.walk;
     let flags = (u32::from(quality.animated_seed) * layout::ANIMATED_SEED) | (u32::from(quality.specular_antialiasing) * layout::SPECULAR_AA);
     let rays_table = s.rays.as_ref().context("path ray table")?;
@@ -4176,7 +4267,33 @@ pub(crate) fn record(
     let pass_variance = !capture && outputs.variance && plane_layout.variance_base.is_some();
     let pass_denoise_guides = !capture && outputs.denoise_guides && plane_layout.denoise_guides_base.is_some();
     let pass_extra_guides = !capture && outputs.extra_guides && plane_layout.extra_guides_base.is_some();
-    let pass_flags = u32::from(pass_lighting) * layout::PASS_LIGHTING
+    let normal_base = plane_layout.world_normal_base.filter(|_| outputs.world_normal && !capture);
+    let position_base = plane_layout.position_base.filter(|_| outputs.position && !capture);
+    let uv_base = plane_layout.uv_base.filter(|_| outputs.uv && !capture);
+    let lobe_colors_base = plane_layout.lobe_colors_base.filter(|_| outputs.lobe_colors && !capture);
+    let material_index_base = plane_layout.material_index_base.filter(|_| outputs.material_index && !capture);
+    let ao_base = plane_layout.ao_base.filter(|_| outputs.ao && !capture);
+    let mist_base = plane_layout.mist_base.filter(|_| outputs.mist && !capture);
+    let mist = &s.render.mist;
+    let mist_flags = if mist_base.is_some() {
+        use vork_scene::v2::MistFalloff;
+        layout::PASS_MIST | match mist.falloff {
+            MistFalloff::Quadratic => layout::MIST_QUADRATIC,
+            MistFalloff::Linear => 0,
+            MistFalloff::InverseQuadratic => layout::MIST_INVERSE_QUADRATIC,
+        }
+    } else { 0 };
+    let surface_rows = u32::from(mist_base.is_some()) + u32::from(normal_base.is_some()) + u32::from(uv_base.is_some()) + u32::from(ao_base.is_some()) + 3 * u32::from(lobe_colors_base.is_some());
+    let surface_base = normal_base.or(uv_base).or(lobe_colors_base).or(ao_base).or(mist_base).or(position_base).or(material_index_base).unwrap_or(0);
+    ensure!(surface_base <= u32::from(u16::MAX), "surface pass plane offset exceeds uniform packing");
+    let pass_flags = (surface_base << 16) | mist_flags
+        | u32::from(normal_base.is_some()) * layout::PASS_WORLD_NORMAL
+        | u32::from(lobe_colors_base.is_some()) * layout::PASS_LOBE_COLORS
+        | u32::from(material_index_base.is_some()) * layout::PASS_MATERIAL_INDEX
+        | u32::from(ao_base.is_some()) * layout::PASS_AO
+        | u32::from(uv_base.is_some()) * layout::PASS_UV
+        | u32::from(position_base.is_some()) * layout::PASS_POSITION
+        | u32::from(pass_lighting) * layout::PASS_LIGHTING
         | u32::from(pass_variance) * layout::PASS_VARIANCE
         | u32::from(pass_denoise_guides) * layout::PASS_DENOISE_GUIDES
         | u32::from(pass_extra_guides) * layout::PASS_EXTRA_GUIDES;
@@ -4186,6 +4303,7 @@ pub(crate) fn record(
         pass_lighting,
         pass_variance,
         pass_extra_guides,
+        surface_rows,
     );
     let lighting_base = plane_layout.lighting_base.unwrap_or(0);
     let variance_base = plane_layout.variance_base.unwrap_or(0);
@@ -4212,6 +4330,7 @@ pub(crate) fn record(
             extra_guides_base | (scratch_stride << 16),
         ],
         authored_flight: [s.propagation_base,retained.trace.propagation_slot,0,retained.trace.medium_leg_slot],
+        surface_tables: [s.surface_tables_base, plane_layout.sample_count_base.filter(|_| outputs.sample_count && !capture).unwrap_or(0), mist.start.to_bits(), mist.depth.to_bits()],
         receiver: [0; 4],
         material_aovs: [0, u32::from(!retained.trace.writes_aovs), 0, 0],
         #[cfg(target_os="macos")]
@@ -4308,7 +4427,7 @@ pub(crate) fn record(
             | u32::from(crate::catcher::has_mattes(&s.scene)) * layout::OUTPUT_HOLDOUT
             | u32::from(s.spectral) * layout::OUTPUT_SPECTRAL;
     }
-    let catcher_film=s.has_catchers;
+    let catcher_film=s.has_catchers && !position_only;
     if catcher_film { params.sampling[3]|=layout::CATCHER_FILM; }
     let procedural_hits=trace.procedural_hits;
     if procedural_hits { params.sampling[3]|=layout::PROCEDURAL_HITS; }
@@ -4347,7 +4466,7 @@ pub(crate) fn record(
     };
     let scratch_terms = (REG_PATH_MEDIUM_PHASE_TERM + 1) * u32::from(medium);
     let receiver_capacity =
-        receiver_terms.max(surface_terms).max(scratch_terms) + REG_PATH_ANALYTIC_TERMS * u32::from(trace.segment_light_terms);
+        receiver_terms.max(surface_terms).max(scratch_terms) + u32::from(ao_base.is_some()) + REG_PATH_ANALYTIC_TERMS * u32::from(trace.segment_light_terms);
     // Every lit receiver stores its point and lighting for the hook resolve;
     // visibility adds one contribution per connection term.
     let open_lighting_planes = if trace.queues.lit_receivers {
@@ -4358,20 +4477,20 @@ pub(crate) fn record(
     // Each slot reserves this many result terms, interleaved in groups of 32 slots.
     params.propagation[3]=receiver_capacity;
     let output_flags=params.sampling[3];
-    let authored_outputs = params.environment[2] != 0 && (trace.writes_aovs);
-    let first_outputs = authored_outputs || params.environment[3] != 0 || params.sampling[3] & layout::OUTPUT_HOLDOUT != 0 || params.light_groups[3] != 0 || (params.path_passes[0] & layout::PASS_EXTRA_GUIDES) != 0;
+    let first = FirstOutputs {
+        authored: params.environment[2] != 0 && trace.writes_aovs,
+        crypto: crypto_sample != 0,
+        guides: guides.is_some() || output_flags & layout::OUTPUT_HOLDOUT != 0
+            || (!capture && FirstOutputs::surface_guides(outputs)),
+    };
+    let first_outputs = first.requested();
     let inline_first_guides = crate::slang_forward::PathTarget::new(r).inline_first_guides();
     let spectral_active = s.spectral || s.camera_programs.iter().any(|c| c.spectral);
-    let needs_first_outputs_stage = needs_first_outputs_stage(
-        first_outputs,
-        inline_first_guides,
-        spectral_active,
-        params.environment[2],
-        s.first_program_material.is_some(),
-        medium,
-        catcher_film,
-        crypto_sample,
-    );
+    let needs_first_outputs_stage = first.stage(inline_first_guides, spectral_active, catcher_film);
+    // A requested channel without a writer is zero for the whole view. Clear
+    // its resolved buffer once, without allocating film terms or queuing replay.
+    let clear_unwritten = params.environment[2] != 0 && !first.authored;
+    if clear_unwritten { params.environment[2] = 0; }
     params.sampling[2] |= u32::from(first_outputs) * layout::FIRST_OUTPUTS;
     // No boundary producer can create optical state in an install without solids.
     let tracks_optics = trace.queues.tracks_optics();
@@ -4432,7 +4551,7 @@ pub(crate) fn record(
     };
 
     // Each round owns its indirect arguments and regional scatter counter.
-    let photon_caustics = s.photon_caustics && trace.queues.photons;
+    let photon_caustics = !position_only && s.photon_caustics && trace.queues.photons;
     let bucket_count = if trace.queues.sort_surfaces { s.surface_bucket_count } else { 0 };
     let rounds=(params.bounces[0]+params.limits[2]+2) as usize;
     let scheduled_rounds = if trace.opaque_triangle_paths && !photon_caustics {
@@ -4474,13 +4593,13 @@ pub(crate) fn record(
     };
     let direct_guides_eligible = guides.is_some() && !adaptive && !medium && params.light_groups[0] == 0;
     let direct_accumulate_eligible = !adaptive
-        && !authored_outputs
+        && !first.authored
         && !catcher_film
         && !medium
         && output_flags & layout::OUTPUT_CONTROLS_AND_HOLDOUT == 0
         && params.light_groups[0] == 0
         && params.light_groups[3] == 0
-        && params.path_passes[0] == 0
+        && params.path_passes[0] == 0 && params.surface_tables[1] == 0
         && !reflecting_lit
         && s.scene.propagation.is_none()
         && s.render.motion_blur.as_ref().is_none_or(|shutter| shutter.shutter == 0.)
@@ -4539,7 +4658,7 @@ pub(crate) fn record(
     }
     let plan_batch = |allow_direct: bool, packed_guides: bool, direct_env: bool| -> Result<BatchPlan> {
         let env_guides = layout::GUIDE_PLANES * u32::from(guides.is_some() && !packed_guides);
-        let rare_planes = base_rare_planes + 3 * u32::from(direct_env);
+        let rare_planes = base_rare_planes + u32::from(surface_rows > 0 || position_base.is_some()) + 3 * u32::from(direct_env);
         let optional_tail_planes = path_queue_tail::FIRST_OUTPUT_PLANES * u32::from(first_outputs && !packed_guides)
             + base_optional_tail_planes
             + 2;
@@ -4552,7 +4671,7 @@ pub(crate) fn record(
             4 * (1 + u64::from(params.environment[2])) + u64::from(adaptive)
                 + u64::from(env_guides)
                 + 3 * u64::from(params.light_groups[0])
-                + u64::from(medium)
+                + u64::from(medium) + 4 * u64::from(surface_rows)
         };
         let layout = pool::StateLayout { planes, buckets: bucket_count, header_words };
         // Film rows are shared by the entire pool and charged separately.
@@ -4561,7 +4680,7 @@ pub(crate) fn record(
             header_words: header_words + 1 + transfer_words * u64::from(!needs_transfer),
             buckets: bucket_count,
         };
-        let aligned_cap = if per_sample_outputs { 1 } else if adaptive {
+        let aligned_cap = if position_only || per_sample_outputs { 1 } else if adaptive {
             adaptive_pilot(samples as usize).unwrap_or(1) as u32
         } else { samples.min(64) };
         let photon_cap = if photon_caustics && samples >= 32 { batch_limit } else { bound.batch };
@@ -4579,9 +4698,29 @@ pub(crate) fn record(
         let cap_bound = r.test_path_launches.as_ref().map_or(cap_bound, |test| {
             cap_bound.min(test.lock().unwrap().max_rays.max(1))
         });
-        // The working set already charges medium state per slot. Preserve the
-        // historical limit for medium photon maps whose density depends on admission.
-        let pool_limit = if medium && photon_caustics { 24u64 << 20 } else { u64::MAX };
+        // Bound the state reused between medium integration and source sampling.
+        // Shadow blockers and material transfers live in separate passes. Charge
+        // them to device memory, but not to this pair's bandwidth budget.
+        // Photon density depends on the original combined admission.
+        const MEDIUM_POOL_WORDS: u64 = 24 << 20;
+        let pool_limit = if medium && photon_caustics { MEDIUM_POOL_WORDS } else { u64::MAX };
+        let cap_bound = if medium && !photon_caustics {
+            // A source phase processes one analytic pair. Segment and
+            // scattering phases run in sequence. Scattering also samples
+            // the environment and any mesh and field emitters.
+            let source_terms = REG_PATH_ANALYTIC_TERMS
+                + 1 + u32::from(trace.queues.mesh_sources)
+                + u32::from(params.implicit[3] != 0 || trace.queues.volume_emitters);
+            let cold = u64::from(receiver_capacity - source_terms) * u64::from(layout::CONNECTION_WORDS + 1);
+            let active = pool::StateLayout { planes: planes - cold, ..layout };
+            // Locality can shrink a batch to one path, never raise a device limit.
+            let local = active.capacity(cap_bound, MEDIUM_POOL_WORDS.max(active.output_start(1)));
+            #[cfg(target_os="macos")]
+            let cores = trace.metal_launch.shader_cores;
+            #[cfg(not(target_os="macos"))]
+            let cores = None;
+            medium_slots(local, cap_bound, cores)
+        } else { cap_bound };
         let admit = |set: &pool::StateLayout, film, target: u32| {
             let slots = admit_path_slots(cap_bound, set,
                 plan_budget.saturating_sub(film).min(pool_limit), blocker_words, storage,
@@ -4677,6 +4816,20 @@ pub(crate) fn record(
     let dense_camera = !needs_refill && !adaptive && !initial_boundary && !medium && !trace.queues.volume_emitters;
     let mut stages = Vec::new();
     let queues = trace.queues;
+    // Snapshot for the whole recording. Photon and walk-exit dispatches
+    // continue to use the original, complete Surface queue.
+    // Standalone renders reuse one recording across sample batches and frames.
+    // Record both ranges up front. Until the next readiness snapshot sees Base,
+    // its dispatch runs the general fallback on just the simple range. Retained
+    // installs can record the split later and keep one launch for early previews.
+    let base_range = trace.base_range.as_ref()
+        .filter(|(_, stage)| trace.bank.is_none() || stage.ready());
+    let push_eye_stage = |stages: &mut Vec<(usize, u32)>, round, mode| {
+        if mode == slang_forward::SURFACE_STAGE && base_range.is_some() {
+            stages.push((round, mode));
+        }
+        stages.push((round, mode));
+    };
     let eye_round: Vec<u32> = stages::ROUND.into_iter()
         .filter(|&mode| !(mode == stages::FIRST_OUTPUTS_STAGE && !needs_first_outputs_stage) && queues.installs(mode, medium))
         .collect();
@@ -4684,7 +4837,9 @@ pub(crate) fn record(
     stages.push((0, 1));
     let push_eye_round = |stages: &mut Vec<(usize, u32)>, round: usize| {
         if initial_boundary { stages.push((round, 13)); }
-        for &mode in &eye_round { stages.push((round, mode)); }
+        for &mode in &eye_round {
+            push_eye_stage(stages, round, mode);
+        }
         if catcher_film { stages.push((round, 18)); }
         if reflecting_lit {
             for &mode in &eye_round {
@@ -4717,7 +4872,7 @@ pub(crate) fn record(
             if initial_boundary { stages.push((step, 13)); }
             for &mode in &eye_round {
                 if mode == stages::FIRST_OUTPUTS_STAGE { continue; }
-                stages.push((step, mode));
+                push_eye_stage(&mut stages, step, mode);
             }
             stages.push((step, 18));
             if reflecting_lit {
@@ -4754,6 +4909,16 @@ pub(crate) fn record(
     let photon_stages = photon_split.map_or(0, |(_, _, end)| end);
     let publish_start = stages.len();
     if sample_batch > 1 { stages.push((0,7)); }
+    // The two launches share mode 0. Use the same word for the indirect
+    // grid, shader bound and profiler, even when one range is empty.
+    let surface_queue = |index: usize| {
+        if base_range.is_none() || stages[index].1 != slang_forward::SURFACE_STAGE { return None; }
+        Some(if stages[index - 1].1 == slang_forward::SURFACE_STAGE {
+            layout::QUEUE_GENERAL_SURFACE
+        } else {
+            layout::QUEUE_BASE_SURFACE
+        })
+    };
     let alignment = d.limits().min_uniform_buffer_offset_alignment as usize;
     let settings_bytes = std::mem::size_of::<PathUniform>();
     let stride = settings_bytes.next_multiple_of(alignment);
@@ -4840,7 +5005,7 @@ pub(crate) fn record(
         params.clamp[3] = (header_offset + round_words * (round as u64 * phases + u64::from(mode >= 64))) as u32;
         #[cfg(target_os="macos")]
         if let Some(word) = stage.queue_word() {
-            params.metal_dispatch[0] = params.clamp[3] + word;
+            params.metal_dispatch[0] = params.clamp[3] + surface_queue(stage_index).unwrap_or(word);
         } else if stage.launch == Launch::StreamRefill {
             params.metal_dispatch[0] = layout::STREAM_REFILL_DISPATCH;
         }
@@ -4856,6 +5021,10 @@ pub(crate) fn record(
             };
         }
         params.tile = [0, 0, 0, 1];
+        if mode == 10 && !light_pass && let Some(([authored, constant], _)) = base_range {
+            // Prefix only. Shading needs the original tile for pixel identity.
+            params.tile = [*authored, *constant, 1, 1];
+        }
         params.pool[0] = if light_pass { photon_slots } else { width * height };
         params.propagation[0] |= u32::from(stage.walk && rays.walk_tlas.is_some()) * layout::LOCAL_WALK_QUERY;
         params.boundaries[2] = 0;
@@ -4996,7 +5165,12 @@ pub(crate) fn record(
             assert!(offset + 12 <= size, "path launch dimensions exceed state binding");
             address + offset
         };
-        let exe = executables[mode as usize].expect("validated path stage");
+        let queue = surface_queue(stage_index);
+        let exe = if queue == Some(layout::QUEUE_BASE_SURFACE) {
+            &base_range.expect("split Surface pipeline").1
+        } else {
+            executables[mode as usize].expect("validated path stage")
+        };
         let stage = PathStage::of(mode);
         let dims = {
             assert!(state_words <= state_budget && 4 * state_words <= state.size(),
@@ -5020,7 +5194,7 @@ pub(crate) fn record(
                 }
                 Launch::Image => [width, (window_pixels as u32).div_ceil(width), 1],
                 Launch::Queue(word) => {
-                    let word = u64::from(word);
+                    let word = u64::from(queue.unwrap_or(word));
                     assert!(word + u64::from(layout::DISPATCH_WORDS) <= round_words);
                     let args = argument_address(header + ((round as u64 * phases + phase) * round_words + word) * 4);
                     [args as u32, (args >> 32) as u32, 0]
@@ -5072,13 +5246,15 @@ pub(crate) fn record(
                 publish: dispatches[publish_start..].to_vec(),
             }
         });
-        let direct_clear = direct_accumulate.then(|| crate::graph::DirectClear {
-            guides: (guides.is_some() && !direct_packed_guides).then(|| guides.unwrap().clone()),
-            aovs: (params.environment[2] > 0).then(|| aovs.clone()),
+        let clear = (direct_accumulate || clear_unwritten).then(|| crate::graph::FilmClear {
+            guides: guides.filter(|_| direct_accumulate && !direct_packed_guides).cloned(),
+            aovs: (clear_unwritten || first.authored).then(|| aovs.clone()),
         });
-        let feedback = std::sync::Arc::new(crate::graph::PathFeedback::new(
+        let mut feedback = crate::graph::PathFeedback::new(
             d, Some(state), address, sample_batch as usize, view.path_probe.clone(),
-        ).with_direct(direct_accumulate, direct_clear));
+        ).with_film(direct_accumulate, clear);
+        feedback.position_only = position_only;
+        let feedback = std::sync::Arc::new(feedback);
         let profile = std::env::var("VORK_STAGE_PROFILE").ok().and_then(|s| {
             if s == "queues" { Some(crate::graph::StreamStageProfile::Queues) }
             else { s.parse::<u32>().ok().map(crate::graph::StreamStageProfile::Mode) }
@@ -5129,7 +5305,7 @@ pub(crate) fn record(
             ]),
             profile,
         };
-        let name = crate::constants::GPU_SPANS[32];
+        let name = if position_only { "position visibility" } else { crate::constants::GPU_SPANS[32] };
         recorder.compute(crate::graph::Pass::Path, name, name, false, init);
         recorder.feedback_last(r, Some(feedback.clone()));
         recorder.stream_last(stream);
@@ -6770,11 +6946,11 @@ mod tests {
             attributes: Default::default(),
         };
         let ranges = [
-            BoundaryRange { geometry: &geometry, start: 0, end: split, deform },
-            BoundaryRange { geometry: &geometry, start: split, end: geometry.indices.len(), deform },
+            BoundaryRange { geometry: &geometry, start: 0, end: split, deform, unknown: false, possible_glass: false, transmitting: true, static_for_diagnostics: !deform, authored_mesh: !deform, authored_positions: None },
+            BoundaryRange { geometry: &geometry, start: split, end: geometry.indices.len(), deform, unknown: false, possible_glass: false, transmitting: true, static_for_diagnostics: !deform, authored_mesh: !deform, authored_positions: None },
         ];
-        let mut welds = Default::default();
-        (matches!(boundary_closure(&ranges, &mut welds), SolidClosure::Closed), !welds.is_empty())
+        let welds = std::collections::HashMap::from([(ranges[0].weld_address(), Default::default())]);
+        (boundary_closure(&ranges, &welds).closed, welds.values().any(|w| w.get().is_some()))
     }
 
     #[test]
@@ -8048,16 +8224,20 @@ mod tests {
         unwritten.render.aovs.push(vork_scene::v2::from_test_value(json!({"name":"unused","type":"value"}))?);
         let mut readback = crate::InstallOptions::default();
         readback.readback.aovs = true;
+        // Merely listing a matte type does not request its readback.
+        readback.cryptomatte.push(crate::CryptoType::Object);
+        readback.readback.cryptomatte = false;
         super::INSTALLED_STAGES.set(Some(Vec::new()));
         let result = renderer.install_with_options(unwritten, std::path::Path::new("."), readback);
         let installed = super::INSTALLED_STAGES.take().unwrap();
         drop(result?);
         let (_, _, queues) = installed.into_iter().next().expect("installed path stage");
-        assert_eq!(queues.first_output_stage(), super::stages::FIRST_OUTPUTS_STAGE);
+        assert!(!queues.installs(super::stages::FIRST_OUTPUTS_STAGE, true));
 
         super::INSTALLED_STAGES.set(Some(Vec::new()));
         let mut options = crate::InstallOptions::default();
         options.cryptomatte.push(crate::CryptoType::Object);
+        options.readback.cryptomatte = true;
         let res = renderer.install_with_options(doc, std::path::Path::new("."), options);
         let installed = super::INSTALLED_STAGES.take().unwrap();
         res?;
@@ -8214,6 +8394,16 @@ mod tests {
             assert!(!mask30_aov[slot], "stage 30 with AOVs must drop non-surface slot {slot}: {mask30_aov:?}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn medium_slots_balance_locality_and_refill_within_device_limits() {
+        use super::medium_slots;
+        assert_eq!(medium_slots(120000, 800000, None), 120000);
+        assert_eq!(medium_slots(120000, 800000, Some(8)), 120000);
+        assert!(medium_slots(120000, 800000, Some(48)) > 120000);
+        assert_eq!(medium_slots(1000, 3000, Some(48)), 3000);
+        assert_eq!(medium_slots(0, 0, Some(u32::MAX)), 0);
     }
 
     #[test]
@@ -8978,20 +9168,42 @@ mod tests {
     }
 
     #[test]
-    fn first_outputs_stage_is_skipped_when_inline_guides_cover_all_outputs() {
-        // Guide-only 1080p denoise=True on inline-first-guides targets skips stage 30 completely.
-        assert!(!super::needs_first_outputs_stage(true, true, false, 0, false, false, false, 0));
-        assert!(!super::needs_first_outputs_stage(true, true, false, 0, true, false, false, 0));
-        // Built-in-only scene with unused AOV declaration also handles everything inline.
-        assert!(!super::needs_first_outputs_stage(true, true, false, 1, false, false, false, 0));
-        // Non-inline target, spectral, authored AOV, medium+AOV, catcher or crypto keep stage 30.
-        assert!(super::needs_first_outputs_stage(true, false, false, 0, false, false, false, 0));
-        assert!(super::needs_first_outputs_stage(true, true, true, 0, false, false, false, 0));
-        assert!(super::needs_first_outputs_stage(true, true, false, 1, true, false, false, 0));
-        assert!(super::needs_first_outputs_stage(true, true, false, 1, false, true, false, 0));
-        assert!(super::needs_first_outputs_stage(true, true, false, 0, false, false, true, 0));
-        assert!(super::needs_first_outputs_stage(true, true, false, 0, false, false, false, 4));
-        assert!(!super::needs_first_outputs_stage(false, false, true, 1, true, true, true, 4));
+    fn deferred_first_output_matches_the_next_install_without_entering_the_current_trace() {
+        for medium in [false, true] {
+            for propagation in [false, true] {
+                let mut unused = super::StageQueues { medium, propagation, skip_first_stage: true, ..Default::default() };
+                unused.plan_first_outputs(false, false, || false);
+                let mode = super::stages::FIRST_OUTPUTS_STAGE;
+                assert!(!unused.stages(medium).any(|s| s.0 == mode));
+                let mut crypto = super::StageQueues { skip_first_stage: false, ..unused };
+                crypto.plan_first_outputs(true, false, || false);
+                let stage = crypto.stages(medium).find(|s| s.0 == mode).unwrap();
+                assert_eq!(unused.deferred_first, Some(stage.1));
+                assert_eq!(crypto.deferred_first, None);
+                assert_eq!(unused.interior_copies(true), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn first_outputs_follow_consumers() {
+        let empty = super::FirstOutputs::default();
+        assert!(!empty.requested());
+        assert!(!empty.stage(false, true, true));
+        let guides = super::FirstOutputs { guides: true, ..empty };
+        assert!(guides.requested());
+        assert!(!guides.replay());
+        assert!(!guides.stage(true, false, false));
+        assert!(guides.stage(false, false, false));
+        assert!(guides.stage(true, true, false));
+        assert!(guides.stage(true, false, true));
+        for base in [empty, guides] {
+            for output in [super::FirstOutputs { authored: true, ..base },
+                           super::FirstOutputs { crypto: true, ..base }] {
+                assert!(output.replay());
+                assert!(output.stage(true, false, false));
+            }
+        }
     }
 
     #[test]

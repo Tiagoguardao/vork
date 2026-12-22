@@ -1,8 +1,10 @@
 PROGRAMS
 For a canvas path or text fill or stroke, implement float4 paint(PaintContext c, Inputs i). See vork help paint.
 Geometry builders (box, sphere, grid, cylinder, cone, torus, capsule, revolve,
-sweep): vork help std --all. For data-only surfaces use std/openpbr (vork help
-materials). Data bindings share shipped code; custom surfaces can add first-render compilation.
+sweep): vork help std --all. For surfaces, start with std programs, including
+std/openpbr for data bindings. Use material graphs for procedural OpenPBR surfaces
+in std/path (vork help materials). Use custom Slang for stages or surface behavior
+that these options cannot express, including custom procedural surfaces in raster profiles.
 For custom Slang stages, bindings and ABI use vork help programs --all.
 All authored Slang stages get float PI (π) and TAU (2π) from `import vork;`.
 A program may declare its own PI; it takes precedence.

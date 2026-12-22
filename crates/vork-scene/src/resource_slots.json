@@ -209,6 +209,18 @@
         }
       }
     },
+    "Graph": {
+      "properties": {
+        "nodes": {
+          "values": {
+            "ref": "Operation"
+          }
+        },
+        "surface": {
+          "ref": "Surface"
+        }
+      }
+    },
     "GridBinding": {
       "properties": {
         "grid": {
@@ -317,16 +329,27 @@
       ]
     },
     "Material": {
-      "properties": {
-        "inputs": {
-          "values": {
-            "ref": "Input"
+      "branches": [
+        {
+          "properties": {
+            "inputs": {
+              "values": {
+                "ref": "Input"
+              }
+            },
+            "program": {
+              "ref": "NameOr2"
+            }
           }
         },
-        "program": {
-          "ref": "NameOr2"
+        {
+          "properties": {
+            "graph": {
+              "ref": "Graph"
+            }
+          }
         }
-      }
+      ]
     },
     "MaterialPaint": {
       "properties": {
@@ -573,6 +596,13 @@
                 }
               ]
             },
+            "face_image": {
+              "branches": [
+                {
+                  "ref": "NameOr4"
+                }
+              ]
+            },
             "image": {
               "branches": [
                 {
@@ -705,6 +735,12 @@
         }
       ]
     },
+    "Operation": {
+      "values": {
+        "ref": "Port"
+      },
+      "properties": {}
+    },
     "OutputDestination": {
       "properties": {
         "file": {
@@ -716,6 +752,13 @@
       "branches": [
         {
           "ref": "MaterialPaint"
+        }
+      ]
+    },
+    "Port": {
+      "branches": [
+        {
+          "ref": "Input"
         }
       ]
     },
@@ -777,6 +820,13 @@
           "ref": "NameOr3"
         }
       }
+    },
+    "Surface": {
+      "branches": [
+        {
+          "ref": "Operation"
+        }
+      ]
     },
     "TextureBinding": {
       "properties": {

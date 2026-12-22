@@ -437,7 +437,11 @@ fn prefer_packaged_pipeline_cache(gpu: Option<vork_render::GpuSelection>, gpu_me
     } else {
         probe.arg("--prefer-archive");
     }
-    let mut run = || match probe.output() {
+    let mut run = || match if fetch {
+        // Setup cannot lose the rest of its required checks to an optional
+        // seed probe. Its own deadline includes downloads and driver admission.
+        setup::seed_probe(&mut probe, setup_seed::PROBE_BUDGET)
+    } else { probe.output() } {
         Ok(result) if result.status.success() => {
             let _ = write!(std::io::stderr(), "{}", String::from_utf8_lossy(&result.stderr));
             Some(true)
@@ -452,7 +456,7 @@ fn prefer_packaged_pipeline_cache(gpu: Option<vork_render::GpuSelection>, gpu_me
             None
         }
         Err(error) => {
-            let _ = writeln!(std::io::stderr(), "warning: could not start the NVIDIA pipeline cache probe: {error}");
+            let _ = writeln!(std::io::stderr(), "warning: could not complete the NVIDIA pipeline cache probe: {error}");
             None
         }
     };
@@ -749,6 +753,13 @@ fn run() -> Result<()> {
         writer.write_all(b"]}\n").and_then(|_| writer.flush()).map_err(output::error)?;
         return Ok(());
     }
+    // Direct package builders and detached catalogue jobs have no
+    // foreground supervisor. Re-exec before any driver probing.
+    if !supervise::worker() && matches!(command,
+        Command::ContinueShaderSetup { .. } | Command::Setup { warmup_worker: true, .. })
+    {
+        return setup::supervise_direct();
+    }
     let gpu_memory_mib = match &command {
         Command::Render { gpu_memory_mib, .. } | Command::Session { gpu_memory_mib, .. } => *gpu_memory_mib,
         #[cfg(target_os = "linux")]
@@ -904,24 +915,24 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
     if let Command::Setup { all, usd, skip_warmup, verbose, warmup_worker, gpu, path_stage, record_seed_coverage } = &command {
         // Supervise required checks even when warming is skipped.
         if !warmup_worker {
-            if *usd && !*all { return setup_usd::install(); }
+            if *usd && supervise::worker() {
+                if !*all { return setup_usd::install(); }
+                setup_usd::install_for_setup();
+                return Ok(());
+            }
+            if *usd && !*all { return setup::install_usd(true); }
             setup::bounded(*all, *skip_warmup, *verbose, *gpu, path_stage)?;
             // GPU setup never waits on the optional USD reader. An explicit
             // --usd still fails the command; --all alone only warns.
-            if *usd { setup_usd::install()?; } else if *all { setup_usd::install_for_setup(); }
+            if *all { setup::install_usd(*usd)?; }
             return Ok(());
         }
-        // Serialize Metal seed admission through archive verification inside
-        // the supervised worker so lock contention uses the personal budget.
-        #[cfg(target_os = "macos")]
-        let _archive_setup = if supervise::worker() && vork_render::disk_cache::disk_cache_enabled() {
-            setup::stage(setup::ARCHIVE_WAIT)?;
-            Some(setup_component::lock_install(&vork_render::disk_cache::cache_root().join("pipelines"))?)
-        } else {
-            None
-        };
-        if supervise::worker() {
-            setup::stage("checking OpenVDB converter")?;
+        // Direct package workers require complete archives on every backend,
+        // including Metal where there is no Vulkan coverage ledger.
+        let direct = std::env::var_os(setup::DIRECT).is_some();
+        let require_cache = direct || *record_seed_coverage;
+        if supervise::worker() && !direct {
+            setup::stage(setup::Stage::Converter)?;
             setup_vdb::install_for_setup()?;
         }
         if !skip_warmup {
@@ -929,7 +940,7 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
         }
         output!("vork {}", env!("VORK_VERSION"));
         output!("OS: {} ({})", std::env::consts::OS, std::env::consts::ARCH);
-        setup::stage("checking FFmpeg")?;
+        setup::stage(setup::Stage::Ffmpeg)?;
         match std::process::Command::new("ffmpeg").arg("-version").output() {
             Ok(output) if output.status.success() => {
                 if let Some(version) = String::from_utf8_lossy(&output.stdout).lines().next() {
@@ -938,15 +949,34 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
             }
             _ => output!("FFmpeg version: unavailable"),
         }
+        // Cache admission may defer the rest of warmup. Validate the required
+        // compiler first. Slang memoizes this live check for the tool report,
+        // which publishes the same result to the device's admission ledger.
+        setup::stage(setup::Stage::Tools)?;
+        vork_slang::Compiler::discover().version()
+            .context("setup tools failed: Slang")
+            .context(vork_render::failure::FailureKind::Setup)?;
         let progress = progress::Monitor::start(vork_slang::progress::Phase::Setup("opening GPU and checking tools"));
-        setup::stage("opening GPU")?;
+        setup::stage(setup::Stage::Gpu)?;
         let _creation_events = supervise::events(std::env::var_os("VORK_SETUP_CREATION_EVENTS").is_some())?;
         #[cfg(any(target_os = "macos", windows))]
         let prepare_seed: Option<fn(&str, &std::path::Path)> = Some(|key, dir| { setup_seed::prepare(key, dir); });
         #[cfg(not(any(target_os = "macos", windows)))]
         let prepare_seed = None;
         let prepare_seed = if command.checks_tools_only() { None } else { prepare_seed };
-        let renderer=vork_render::Renderer::new_for_setup(prepare_seed).map_err(|error| {
+        let mut producer = setup::Producer::default();
+        let opened = vork_render::Renderer::new_for_setup(prepare_seed, &mut |path| {
+            if !skip_warmup { producer.acquire(path)?; }
+            Ok(())
+        }, setup::activity);
+        if let Err(error) = &opened && error.is::<setup::ProducerUnavailable>() && !require_cache {
+            eprintln!("Warning: skipping shader setup: {error:#}. Missing pipelines will compile on demand.");
+            if let Some(path) = std::env::var_os(supervise::JOURNAL) {
+                std::fs::write(std::path::PathBuf::from(path).join("warmup-cache-incomplete"), b"")?;
+            }
+            return Ok(());
+        }
+        let renderer = opened.map_err(|error| {
             // Prefer concrete loader failures to the renderer's generic container hint.
             let error = match gpu_diagnostics::report() {
                 Some(problems) => error.context(format!("GPU initialization failed. {problems}")),
@@ -958,7 +988,7 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
         })?;
         let device_s = start.elapsed().as_secs_f64();
         let tools_start = std::time::Instant::now();
-        setup::stage("checking tools")?;
+        setup::stage(setup::Stage::Tools)?;
         if !skip_warmup {
             renderer.prepare_path_cache();
         }
@@ -975,20 +1005,31 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
             output!("Shader warmup skipped; rendering will compile pipelines on demand.");
             return Ok(());
         }
-        setup::stage("warming shaders")?;
+        setup::admit(&renderer)?;
 
         let warm_start = std::time::Instant::now();
         vork_slang::progress::phase(vork_slang::progress::Phase::Setup("warming shaders and driver pipelines"), 0);
-        if *record_seed_coverage {
-            renderer.install_release_seed()?;
+        let warmup = if *record_seed_coverage {
+            renderer.install_release_seed()
         } else if path_stage.is_empty() {
-            setup::install_catalogue(renderer, if *all { vork_render::SetupTier::All } else { vork_render::SetupTier::Common })?;
+            if producer.waited && !*all && renderer.native_catalogue_cache().is_none() && cfg!(any(target_os = "linux", windows)) {
+                progress.finish();
+                return Ok(());
+            }
+            renderer.install_setup(if *all { vork_render::SetupTier::All } else { vork_render::SetupTier::Common })
         } else {
-            renderer.warm_path_stages(path_stage)?;
+            renderer.warm_path_stages(path_stage)
+        };
+        if let Err(error) = warmup {
+            if require_cache || !error.is::<vork_render::disk_cache::PersistenceFailure>() {
+                return Err(error);
+            }
+            setup::report_cache_failure(&vork_render::disk_cache::cache_root(), &format!("{error:#}"));
         }
         progress.finish();
         output!("Setup phases: device {:.3} s; tools {:.3} s; shaders/cache {:.3} s", device_s, tools_s, warm_start.elapsed().as_secs_f64());
         if setup::warmup_cache_incomplete() {
+            anyhow::ensure!(!require_cache, "setup worker could not persist the complete shader cache");
             if let Some(path) = std::env::var_os(supervise::JOURNAL) {
                 std::fs::write(std::path::PathBuf::from(path).join("warmup-cache-incomplete"), b"")?;
             }

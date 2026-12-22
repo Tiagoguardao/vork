@@ -152,7 +152,7 @@ float gi_light_signal<V:IVariant>(uint identity,uint receiver_links,float3 posit
     let contribution_mask=lights[identity].shadow_offsets[REG_LIGHT_CONTRIBUTION_WORD];
     if((contribution_mask&REG_RAY_DIFFUSE)==0u ||
         !light_receives(contribution_mask,lights[identity].shadow_offsets[REG_LIGHT_LINK_WORD],receiver_links)) return 0.;
-    source=emitter_center_li<V>(specialized_light<V>(lights[identity]),identity,position);
+    source=emitter_center_li<V>(specialized_light<V>(lights[identity]),identity,position,0u,normal);
     let density=source.delta ? 1. : source.pdf;
     let cosine=max(dot(normal,source.direction),0.);
     return density>0. && cosine>0. ? max(dot(source.radiance,REG_LUMINANCE),0.)*cosine*

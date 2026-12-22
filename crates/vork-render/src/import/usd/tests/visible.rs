@@ -252,6 +252,7 @@ fn usd_texture_coordinates_resolve_per_use_with_a_shared_material() -> Result<()
         "nodes": {"/Unmapped": {"materials": {"/Finish": "local_finish"}}}
     }))?;
     let bindings = crate::import::bindings::MaterialSlots::new(&root.kind, Some(&asset.document))?;
+    assert_eq!(bindings.source_slot(unmapped.material().index().unwrap()), mapped.material().index().unwrap());
     assert_eq!(
         bindings.select(unmapped.material().index()),
         Some("root_finish")

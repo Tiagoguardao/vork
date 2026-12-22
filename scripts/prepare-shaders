@@ -68,7 +68,7 @@ with tempfile.TemporaryDirectory(prefix='vork-release-shaders-') as temporary:
     for name in ('vork-slang-filesystem', 'vork-slang-filesystem.exe'):
         if (binary.parent / name).is_file():
             shutil.copy2(binary.parent / name, staged / name)
-    for name in ('slang', 'oidn'):
+    for name in ('slang', 'oidn', 'vork-media'):
         if (binary.parent / name).is_dir():
             shutil.copytree(binary.parent / name, staged / name)
     for library in binary.parent.glob('*.dll'):

@@ -72,7 +72,28 @@ pub(super) fn refuse_node_bindings(scene: &serde_json::Value) -> Result<()> {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
+pub struct Mist {
+    #[schemars(range(min = 0), extend("x-source" = "Blender WorldMistSettings.start", "x-help-path" = "render.mist.start", "x-help" = "nonnegative distance in metres where mist starts"))]
+    pub start: f32,
+    #[schemars(range(min = 0), extend("x-source" = "Blender WorldMistSettings.depth", "x-help-path" = "render.mist.depth", "x-help" = "distance in metres from clear to full mist, zero for a step"))]
+    pub depth: f32,
+    #[schemars(extend("x-source" = "Blender WorldMistSettings.falloff", "x-help-path" = "render.mist.falloff", "x-help" = "quadratic | linear | inverse_quadratic"))]
+    pub falloff: MistFalloff,
+}
+impl Default for Mist {
+    fn default() -> Self {
+        Self { start: 5., depth: 25., falloff: MistFalloff::Quadratic }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MistFalloff { Quadratic, Linear, InverseQuadratic }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
 pub struct Render {
+    #[schemars(extend("x-source" = "Blender WorldMistSettings", "x-help-path" = "render.mist", "x-help" = "distance mask settings for the std/path mist EXR pass"))]
+    pub mist: Mist,
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "render.camera", "x-help" = "camera-node-name|null; null = the only authored camera, else first imported; a camera cut track may select"))]
     pub camera: Option<String>,
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "render.root", "x-help" = "node-name|null; raster draws and lights this subtree; outside objects still cast shadows; path renders the whole scene with a warning; null = whole scene"))]
@@ -144,6 +165,7 @@ impl Default for Render {
             duration: constants::DURATION_SECONDS.parse().expect("default duration"),
             motion_blur: None,
             background: Background::Mode(BackgroundMode::Environment),
+            mist: Mist::default(),
             cryptomatte_levels: constants::CRYPTOMATTE_LEVELS,
             compositor: Vec::new(),
             settings: Settings::default(),

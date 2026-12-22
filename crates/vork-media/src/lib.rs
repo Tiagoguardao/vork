@@ -5,7 +5,32 @@ mod process;
 mod records;
 mod revision;
 pub use process::{DecoderProcess, PixelPipes, stop_decoders_for_exit};
-pub use vork_inputs::{DiagnosticTail, tool_command};
+pub use vork_inputs::DiagnosticTail;
+
+// Input probes and decoders must use the same build. Output encoders select
+// their tools independently through vork_inputs.
+fn media_program(name: &str) -> std::path::PathBuf {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        static DIRECTORY: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        if let Some(dir) = DIRECTORY.get_or_init(|| {
+            let dir = std::env::current_exe().ok()?.parent()?.join("vork-media");
+            dir.is_dir().then_some(dir)
+        }) {
+            return dir.join(name);
+        }
+    }
+    name.into()
+}
+
+pub fn decoder_output(args: &'static [&'static str]) -> std::io::Result<std::process::Output> {
+    vork_inputs::tool_output(media_program("ffmpeg"), args)
+}
+
+pub fn tool_command(name: &str) -> std::process::Command {
+    vork_inputs::tool_command(media_program(name))
+}
+
 pub use revision::{ApertureFrame, AudioStream, MediaBinding, MediaReader, MediaRevision, Streams, VideoStream};
 
 use anyhow::{Context, Result, ensure};

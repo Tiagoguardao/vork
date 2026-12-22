@@ -203,10 +203,23 @@ pub fn is_movie_path(path: &std::path::Path) -> bool {
             .iter().any(|candidate| ext.eq_ignore_ascii_case(candidate)))
 }
 
+/// A numbered frame pattern with a decimal frame field.
+pub fn is_sequence_path(path: &std::path::Path) -> bool {
+    path.file_name().and_then(|n|n.to_str()).is_some_and(|name| {
+        name.match_indices('%').any(|(at,_)| {
+            let tail=&name[at+1..];
+            tail.starts_with('d') || tail.strip_prefix('0').is_some_and(|digits| {
+                let count=digits.bytes().take_while(u8::is_ascii_digit).count();
+                count>0 && digits[count..].starts_with('d')
+            })
+        })
+    })
+}
+
 /// A movie or frame-sequence file: the content with a length of its own.
 pub fn is_media_file(path: &str) -> bool {
-    let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("");
-    name.contains('%') || is_movie_path(std::path::Path::new(path))
+    let path = std::path::Path::new(path);
+    is_sequence_path(path) || is_movie_path(path)
 }
 
 /// A rational for messages: an integer, a decimal when exact, else `n/d`.

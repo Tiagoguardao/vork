@@ -30,9 +30,9 @@ fn spread_light(shape: &str, spread: f32) -> Light {
 fn literal(l: &Light) -> String {
     let v = |a: [f32; 4]| format!("float4({:?},{:?},{:?},{:?})", a[0], a[1], a[2], a[3]);
     format!(
-        "{{{},{},{},{},{},{},{},{}}}",
+        "{{{},{},{},{},{},{},{},{},{}}}",
         v(l.position), v(l.direction), v(l.radiance), v(l.params),
-        v(l.emitter_u), v(l.emitter_v), v(l.emission), v(l.projection)
+        v(l.emitter_u), v(l.emitter_v), v(l.emission), v(l.falloff), v(l.projection)
     )
 }
 
@@ -103,19 +103,20 @@ impl Beam {
 }
 
 fn numerical(source: &str, results: u32) -> Result<Vec<[f32; 4]>> {
-    numerical_with_profiles(source, results, None)
+    numerical_emitter(source, results, None, false)
 }
 
 /// With `profiles`, the kernel's `Key` evaluates authored emitter profiles and
 /// binding 1 holds their words (word 0 unused, as in the material table).
-fn numerical_with_profiles(source: &str, results: u32, profiles: Option<&[u32]>) -> Result<Vec<[f32; 4]>> {
+fn numerical_emitter(source: &str, results: u32, profiles: Option<&[u32]>, face_images: bool) -> Result<Vec<[f32; 4]>> {
     let r = crate::test_renderer()?;
     let source = crate::forward_variant::variant_module(0, false, false, profiles.is_some(), None, source);
     let mut entries = vec![pipelines::buffer_entry(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false })];
     if profiles.is_some() {
         entries.push(pipelines::buffer_entry(1, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }));
     }
-    let pipeline = crate::medium::test_pipeline(&r, &source, &crate::medium::Native::default(), &entries, (1, 1, 1))?;
+    let pipeline = crate::medium::test_pipeline_defines(&r, &source, &crate::medium::Native::default(), &entries, (1, 1, 1),
+        if face_images { &["-DVORK_FACE_IMAGES"] } else { &[] })?;
     let size = u64::from(results) * 16;
     let output = crate::init(&r.device, "spread results", &vec![0u8; size as usize],
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
@@ -374,7 +375,7 @@ void numerical_test(uint3 id:SV_DispatchThreadID) {{
     result[2u*c+1u]=float4(center.direction,0.);
 }}
 "#, case_table(&lights, &rows));
-    let values = numerical_with_profiles(&source, 2 * rows.len() as u32, Some(&words))?;
+    let values = numerical_emitter(&source, 2 * rows.len() as u32, Some(&words), false)?;
     let mut failures = Vec::new();
     for (i, (light, position, normal)) in rows.iter().enumerate() {
         let (v, d) = (values[2 * i], values[2 * i + 1]);
@@ -432,6 +433,57 @@ void numerical_test(uint3 id:SV_DispatchThreadID) {{
         let expected = Beam::new("rectangle", 0., light).base * PI;
         assert_eq!([v[0], v[1], v[2]], [0., 0., 1.], "parallel beam leaked a continuous density: {v:?}");
         assert!((f64::from(v[3]) / expected - 1.).abs() < 1e-5, "parallel beam irradiance {v:?} vs {expected}");
+    }
+    Ok(())
+}
+
+/// Compare both connection strategies with the analytic measures for a receiver
+/// inside a sphere and a receiver-facing disk closer than its radius.
+#[test]
+#[ignore = "requires supported GPU and pinned Slang"]
+fn finite_local_shapes_agree_on_distance_radiance_and_pdf() -> Result<()> {
+    let source = r#"
+import emitter;
+import vork_constants;
+import vork_prelude;
+import variant;
+[[vk::binding(0,0)]] RWStructuredBuffer<float4> result;
+[shader("compute")][numthreads(1,1,1)]
+void numerical_test(uint3 id:SV_DispatchThreadID) {
+    LightValues l={};
+    l.position=float4(0.,0.,.5,2.);
+    l.direction=float4(0.,0.,1.,.9);
+    l.radiance=float4(1.);
+    l.params.y=1.;
+    l.falloff=float4(.75,float(id.x%3u+1u),0.,0.);
+    if(id.x%3u==2u) l.position.w=1.;
+    let sample=emitter_sample_li<Key>(l,0u,float3(0.),float2(.25,.35));
+    let replay=emitter_eval_li<Key>(l,float3(0.),sample.direction);
+    if(id.x>=3u) {
+        result[id.x]=float4(sample.distance,replay.distance,0.,0.);
+        return;
+    }
+    let d2=sample.distance*sample.distance;
+    let expected=d2/(d2+.75)/(4.*REG_PI*REG_PI);
+    result[id.x]=float4(sample.pdf,replay.pdf,sample.radiance.x-expected,replay.radiance.x-sample.radiance.x);
+}
+"#;
+    let rows = numerical(source, 6)?;
+    // u=.25 gives cos(theta)=.5 on the sphere and 1-.25*(1-cos_max)
+    // on the disk. Solve the far sphere root and the plane hit independently.
+    let sphere = 0.25 + 0.8125_f64.sqrt();
+    let disk = 0.5 / (1. - 0.25 * (1. - 0.5 / 1.25_f64.sqrt()));
+    for (row, distance) in rows[4..].iter().zip([sphere, disk]) {
+        for &d in &row[..2] {
+            assert!((f64::from(d) - distance).abs() < 1e-6, "{row:?} vs {distance}");
+        }
+    }
+    assert_eq!(rows[0][0], 0.);
+    for (row, density) in rows[1..].iter().zip([
+        1. / (4. * PI), 1. / (2. * PI * (1. - 0.5 / 1.25_f64.sqrt())),
+    ]) {
+        assert!((f64::from(row[0]) - density).abs() < 1e-6, "{row:?}");
+        assert!((row[0] - row[1]).abs() < 1e-6 && row[2].abs() < 1e-6 && row[3].abs() < 1e-6, "{row:?}");
     }
     Ok(())
 }
@@ -709,6 +761,25 @@ void numerical_test(uint3 id:SV_DispatchThreadID) {
     assert!(v[0][0] < 1./19. && v[0][1] > 19.);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires supported GPU and pinned Slang"]
+fn panel_filters_preserve_representable_hdr_radiance() -> Result<()> {
+    let rows = numerical_emitter(r#"
+import emitter_geometry;
+[[vk::binding(0,0)]] RWStructuredBuffer<float4> result;
+[shader("compute")][numthreads(1,1,1)]
+void numerical_test(uint3 id:SV_DispatchThreadID) {
+    let power=float3(2.e38,2.e38,2.e38);
+    let radiance=panel_radiance(power,float3(2.,0.,1.),2.,1./(10000.*3.14159265));
+    result[0]=float4(radiance/1.e34,panel_channel(1.e35,1.,.01,1./(.00001*3.14159265))/1.e37);
+}"#, 1, None, true)?;
+    for (got, expected) in rows[0].into_iter().zip([2.54648,0.,1.27324,3.18310]) {
+        assert!((got-expected).abs()<1e-4, "{got} vs {expected}");
+    }
+    Ok(())
+}
+
 /// Shared glossy continuation traverses the tree before evaluating the face.
 #[test]
 fn translated_rectangle_tree_encloses_both_face_edges() -> Result<()> {
@@ -754,5 +825,47 @@ void numerical_test(uint3 id:SV_DispatchThreadID) {{
 }}"#, root.lower_power[0],root.lower_power[1],root.lower_power[2],
         root.upper_infinite[0],root.upper_infinite[1],root.upper_infinite[2]);
     assert_eq!(numerical(&source, 1)?[0], [1.,0.,0.,0.]);
+    Ok(())
+}
+
+/// At this translation the entire emitter is one world-space float ULP wide.
+/// Each geometric proposal must resolve both columns and replay the same texel.
+#[test]
+#[ignore = "requires supported GPU and pinned Slang"]
+fn far_rectangle_face_samples_and_hits_agree() -> Result<()> {
+    let words = [2, 1, 0, 1f32.to_bits(), 0, 0, 0, 0, 0];
+    let source = r#"
+import emitter;
+import vork_prelude;
+[[vk::binding(0,0)]] RWStructuredBuffer<float4> result;
+[[vk::binding(1,0)]] StructuredBuffer<uint> face;
+[shader("compute")][numthreads(1,1,1)]
+void numerical_test(uint3 id:SV_DispatchThreadID) {
+    LightValues l={};
+    l.position=float4(262144.,0.,0.,3.);
+    l.direction=float4(0.,0.,-1.,0.);
+    l.emitter_u.x=.03125;l.emitter_v.y=.03125;
+    l.radiance=float4(1.);l.radiance.w=asfloat(1u);
+    let world=float3(l.position.x,0.,-.0625);
+    let proposal=emitter_proposal(l,world,id.x!=0u);
+    uint bright=0u,dark=0u,mismatch=0u;
+    for(uint i=0u;i<8u;++i) {
+        LightConnection empty={};
+        let u=float2((float(i)+.5)/8.,.5);
+        let s=emitter_sample_li_no_spread<Key>(l,empty,world,u,proposal,face);
+        let hit=emitter_eval_li<Key>(l,world,s.direction,face);
+        let sheet_world=world+float3(0.,0.,.015625);
+        let endpoint=emitter_plane_endpoint(l,world,s.direction);
+        let sheet_axis=normalize(emitter_endpoint_delta(l,endpoint,sheet_world));
+        let sheet_hit=emitter_eval_li<Key>(l,sheet_world,sheet_axis,face);
+        if((s.radiance.r>0.)!=(sheet_hit.radiance.r>0.)) mismatch++;
+        if(s.radiance.r>0.) bright++; else dark++;
+        if(s.pdf<=0. || hit.pdf<=0. || (s.radiance.r>0.)!=(hit.radiance.r>0.)) mismatch++;
+    }
+    result[id.x]=float4(bright,dark,mismatch,proposal.rectangle.solid_angle);
+}"#;
+    let rows = numerical_emitter(source, 2, Some(&words), true)?;
+    for row in &rows { assert_eq!(&row[..3], &[4.,4.,0.], "{row:?}"); }
+    assert!(rows[1][3] > 0.);
     Ok(())
 }

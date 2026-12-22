@@ -609,6 +609,21 @@ impl Scene {
             if let Err(error) = result {errors.push(error);}
         }
         for (name, m) in &self.materials {
+            if let Some(graph) = &m.graph {
+                let path = format!("materials.{name}.graph");
+                if let Err(issue) = graph.validate(&path, &self.images) {
+                    errors.push(anyhow::Error::msg(issue));
+                }
+                if camera_materials.contains(name.as_str()) {
+                    errors.push(anyhow::anyhow!("{path}: a surface graph cannot shade a camera"));
+                }
+                if let Some(group) = &m.lightgroup
+                    && let Err(issue) = validate_authored_lightgroup(group, &format!("material {name}"))
+                {
+                    errors.push(issue);
+                }
+                continue;
+            }
             if !self.programs.contains_key(&m.program)
                 && let Some(message) = crate::libraries::removed_module(&m.program) {
                 bail!("{message}");
@@ -617,6 +632,7 @@ impl Scene {
             if let Some(module) = crate::libraries::modules().find(|module| module.name == m.program) {
                 ensure!(module.material, "material {name}: {} is a library-only module, not a material program", m.program);
             }
+            ensure!(m.pass_index != Some(0), "material {name}: pass_index must be in 1..65535; zero is reserved for background");
             if let Some(group) = &m.lightgroup {
                 validate_authored_lightgroup(group, &format!("material {name}"))?;
             }
@@ -985,6 +1001,8 @@ impl Scene {
                     }
                     NodeKind::Light {
                         shape,
+                        falloff_smooth,
+                        emitter_shape,
                         spot_size,
                         spot_blend,
                         spread,
@@ -992,6 +1010,7 @@ impl Scene {
                         temperature,
                         energy: intensity,
                         image,
+                        face_image,
                         medium,
                         shadowed_by,
                         material,
@@ -1002,6 +1021,12 @@ impl Scene {
                         lightgroup,
                         ..
                     } => {
+                        ensure!(falloff_smooth.is_finite() && *falloff_smooth >= 0.,
+                            "light {:?}: falloff_smooth must be finite and nonnegative", n.name);
+                        ensure!(*falloff_smooth == 0. || !matches!(shape, LightShape::Sun | LightShape::Environment),
+                            "light {:?}: falloff_smooth applies only to local lights", n.name);
+                        ensure!(emitter_shape.is_none() || matches!(shape, LightShape::Point | LightShape::Spot),
+                            "light {:?}: emitter_shape applies only to point and spot lights", n.name);
                         if let Some(group) = lightgroup {
                             validate_authored_lightgroup(group, &format!("light {:?}", n.name))?;
                         }
@@ -1072,6 +1097,13 @@ impl Scene {
                             "light {:?}: radius applies only to point and spot lights",
                             n.name
                         );
+                        if let Some(name) = face_image {
+                            ensure!(matches!(shape, LightShape::Rectangle), "light {:?}: face_image applies only to rectangle lights", n.name);
+                            let asset = scene.images.get(name).with_context(|| format!("light {:?}: face_image references missing image {name:?}", n.name))?;
+                            ensure!(asset.file.as_deref().is_some_and(|file| !time::is_media_file(file)
+                                && !std::path::Path::new(file).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ies"))),
+                                "light {:?}: face_image {name:?} requires a still image file", n.name);
+                        }
                         if let Some(i) = image {
                             ensure!(
                                 scene.images.contains_key(i),
@@ -1297,6 +1329,10 @@ impl Scene {
             "render requires positive dimensions/time and samples in {MIN_RENDER_SAMPLES}..={MAX_RENDER_SAMPLES}"
         );
         ensure!(
+            r.mist.start.is_finite() && r.mist.start >= 0. && r.mist.depth.is_finite() && r.mist.depth >= 0.,
+            "render.mist.start and render.mist.depth must be finite nonnegative distances in metres"
+        );
+        ensure!(
             (constants::CRYPTOMATTE_LEVELS_MIN..=constants::CRYPTOMATTE_LEVELS_MAX).contains(&r.cryptomatte_levels)
                 && r.cryptomatte_levels % 2 == 0,
             "render.cryptomatte_levels: expected an even integer in {}..={}; got {}",
@@ -1429,7 +1465,7 @@ fn principled_spelling(name: &str) -> Option<&'static str> {
 }
 /// A material input failure retains its authored field path and the failed constraint.
 #[derive(Debug)]
-struct InputIssue {
+pub(super) struct InputIssue {
     path: String,
     reason: InputReason,
 }
@@ -1454,7 +1490,7 @@ impl std::fmt::Display for InputIssue {
     }
 }
 /// Constants and both binding factors use the same shape and range checks.
-fn validate_openpbr_value(p: &OpenPbrParam, value: &Input) -> std::result::Result<(), InputIssue> {
+pub(super) fn validate_openpbr_value(p: &OpenPbrParam, value: &Input) -> std::result::Result<(), InputIssue> {
     let issue = |path: &str, reason| InputIssue { path: path.into(), reason };
     let scalar = |path: &str, x: f32| {
         if !x.is_finite() {
@@ -1945,12 +1981,14 @@ mod hemisphere_tests {
         let scene: Scene = crate::v2::from_test_value(serde_json::json!({"version":2,
             "nodes":[{"type":"camera"}],
             "buffers":{"empty":{"type":"f32","data":[]},"unaligned":{"type":"f32","data":[1],"offset":2}},
-            "materials":{"first":{"program":"unknown-first"},"second":{"program":"std/color"}}})).unwrap();
+            "materials":{"first":{"program":"unknown-first"},"second":{"program":"std/color"},
+                "paint":{"graph":{"surface":{"op":"open_pbr_surface","base_color":1}}}}})).unwrap();
         let error = scene.validate().unwrap_err().to_string();
         for name in [
             "buffer empty",
             r#"buffer "unaligned": expected a byte offset divisible by 4, found 2"#,
             "unknown-first",
+            "materials.paint.graph.surface.base_color",
             "library-only module",
         ] {
             assert!(error.contains(name), "{error}");

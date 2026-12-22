@@ -127,6 +127,29 @@ pub struct Shot {
 /// A caller's scene rewrite, such as a caller-provided content transform.
 pub type SceneEdit = fn(&mut vork_scene::Scene) -> Result<()>;
 
+/// Only foreground owners share this handle. A compiler job may need the
+/// renderer, but must never be the one to drop it and wait for its own retirement.
+pub(crate) struct SessionRenderer(Arc<Renderer>);
+
+impl SessionRenderer {
+    fn new(renderer: Renderer) -> Arc<Self> {
+        Arc::new(Self(Arc::new(renderer)))
+    }
+}
+
+impl std::ops::Deref for SessionRenderer {
+    type Target = Renderer;
+    fn deref(&self) -> &Renderer { &self.0 }
+}
+
+impl Drop for SessionRenderer {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.0) > 1 && !self.errors.health().session.is_lost() {
+            let _ = self.compiler.settle();
+        }
+    }
+}
+
 /// Finished files and their timings, retaining GPU ownership until dropped.
 /// Library callers reclaim resources normally. A one-shot process can exit with
 /// this value alive after flushing its output, avoiding redundant driver teardown.
@@ -143,7 +166,7 @@ pub struct RenderedShot {
     _scene: Option<Box<InstalledScene>>,
     /// A 2D canvas's document and GPU side.
     _canvas: Option<Box<crate::canvas::Kept>>,
-    _renderer: Option<Arc<Renderer>>,
+    _renderer: Option<Arc<SessionRenderer>>,
     /// The install identity this shot rendered under (delivery shape and resolved settings).
     delivery: String,
 }
@@ -194,7 +217,7 @@ impl AdmittedLook {
 /// each installation result and its intermediate moves on the caller's stack.
 pub(crate) struct RetainedState {
     progressive_slot: Option<Box<FrameSlot>>,
-    renderer: Arc<Renderer>,
+    renderer: Arc<SessionRenderer>,
     installed: Option<(Box<InstalledScene>, String)>,
     canvas: Option<Box<crate::canvas::Kept>>,
 }
@@ -236,7 +259,7 @@ impl RenderedShot {
         _renderer.map(|renderer| RetainedState { renderer, progressive_slot: None, installed: _scene.map(|scene| (scene, delivery)), canvas: _canvas })
     }
     /// A 2D canvas's result: no 3D installation.
-    pub(crate) fn canvas(report: serde_json::Value, install_reused: bool, encoders: Vec<Encoder>, renderer: Arc<Renderer>, canvas: crate::canvas::Kept) -> Self {
+    pub(crate) fn canvas(report: serde_json::Value, install_reused: bool, encoders: Vec<Encoder>, renderer: Arc<SessionRenderer>, canvas: crate::canvas::Kept) -> Self {
         Self { report, installation: Installation::picture(install_reused), _encoders: encoders, _slots: Vec::new(), _scene: None, _canvas: Some(Box::new(canvas)), _renderer: Some(renderer), delivery: String::new() }
     }
     /// End a successful one-shot process after its caller has flushed reports.
@@ -632,8 +655,8 @@ fn validate_world_outputs(outputs: &[Output], render: &DeliveryScene, paths: &[P
             o if o.is_path_pass() => {
                 let token = o.token();
                 ensure_usage!(
-                    render.is_path,
-                    "{token} requires std/path in this build; {} cannot produce this path pass yet; choose --profile std/path or remove it",
+                    render.is_path || *o == Output::MaterialIndex,
+                    "{token} requires std/path in this build; {} supports object_index and material_index for discrete IDs; choose --profile std/path or remove {token}",
                     render.profile_name
                 );
                 if o.is_lighting_layer() {
@@ -682,9 +705,22 @@ pub struct DeliveryScene {
     motion_blur_shutter: Option<f32>,
     #[serde(default)]
     has_shutter_animation: bool,
+    #[serde(default)]
+    has_propagation: bool,
+    #[serde(default)]
+    pinhole_instant: bool,
 }
 
 impl DeliveryScene {
+    fn validate_vector_request(&self, outputs: &[Output]) -> Result<()> {
+        if outputs.contains(&Output::Vector) && self.has_propagation && self.is_path {
+            ensure_usage!(!self.pinhole_instant && (self.has_shutter_animation
+                || self.motion_blur_shutter.is_some_and(|shutter| shutter > 0.)),
+                "Vector requires straight propagation; remove authored propagation or omit the Vector pass");
+        }
+        Ok(())
+    }
+
     fn from_scene(scene: &Scene) -> Self {
         let has_holdouts = {
             let mut stack: Vec<&vork_scene::v2::Node> = scene.nodes.iter().collect();
@@ -704,7 +740,8 @@ impl DeliveryScene {
             has_holdouts,
             omitted_delivery: scene.omitted_delivery(), canvas: scene.is_canvas(), needs_camera_selection: false, relative_stage: None,
             motion_blur_shutter: scene.render.motion_blur.as_ref().map(|m| m.shutter),
-            has_shutter_animation: has_shutter_animation(scene) }
+            has_shutter_animation: has_shutter_animation(scene), has_propagation: scene.propagation.is_some(),
+            pinhole_instant: scene.render.settings.pinhole_instant }
     }
 
     fn for_read_ahead(scene: &Scene, needs_camera_selection: bool) -> Self {
@@ -946,17 +983,30 @@ pub(crate) fn has_frame_pattern(path: &Path) -> bool {
     false
 }
 
-fn resolve_outputs(mut outputs: Vec<Output>, aovs: &[vork_scene::v2::Aov]) -> Vec<Output> {
+fn resolve_outputs(mut outputs: Vec<Output>, aovs: &[vork_scene::v2::Aov]) -> Result<Vec<Output>> {
     if !outputs.is_empty() {
-        // Selecting any light group or lighting layer pass also delivers noisy_image for raw comparison (docs/design/render-passes.md).
+        for (direct, indirect, color) in [
+            (Output::DiffuseDirect, Output::DiffuseIndirect, Output::DiffuseColor),
+            (Output::GlossyDirect, Output::GlossyIndirect, Output::GlossyColor),
+            (Output::TransmissionDirect, Output::TransmissionIndirect, Output::TransmissionColor),
+        ] {
+            if (outputs.contains(&direct) || outputs.contains(&indirect)) && !outputs.contains(&color) {
+                outputs.push(color);
+            }
+        }
+        // Lighting and light groups deliver raw beauty for reconstruction checks.
         if outputs.iter().any(|o| matches!(o, Output::LightGroup(_)) || o.is_lighting_layer()) && !outputs.contains(&Output::NoisyImage) {
             outputs.push(Output::NoisyImage);
         }
-        return outputs;
+        for layer in outputs.iter().filter_map(Output::optional_layer) {
+            anyhow::ensure!(!outputs.contains(&Output::Aov(layer.into())),
+                "authored AOV {layer} collides with the requested {layer} EXR layer; select one or rename the authored AOV");
+        }
+        return Ok(outputs);
     }
-    Output::builtins()
+    Ok(Output::builtins()
         .chain(aovs.iter().map(|aov| Output::Aov(aov.name.clone())))
-        .collect()
+        .collect())
 }
 
 impl Shot {
@@ -1020,8 +1070,10 @@ impl Shot {
         scene.fps = effective.fps.unwrap_or(scene.fps);
         scene.resolution = self.resolution.or(effective.resolution).unwrap_or(scene.resolution);
         scene.is_path = resolved.settings.integrator.is_path();
+        scene.pinhole_instant = resolved.settings.pinhole_instant;
         scene.profile_name = resolved.profile.name.clone();
         let paths = self.out.iter().map(|d| d.file.clone()).collect::<Vec<_>>();
+        scene.validate_vector_request(&self.outputs)?;
         let delivery = plan_delivery(&scene, &paths, &self.outputs, self.at.as_ref(), self.frame_start,
             self.frame_end, self.replies(), self.png_depth, self.exr_codec)?;
         view::require_compatible_scene(self.view.as_ref(), scene.canvas)?;
@@ -1039,7 +1091,7 @@ impl Shot {
         Ok(delivery)
     }
 
-    fn validate_retained_medium(&self, world: &InstalledScene, scene: &Scene,
+    fn validate_retained_exposures(&self, world: &InstalledScene, scene: &Scene,
         delivery: &DeliveryPlan, resolved: &ResolvedCall,
         target: crate::output_device::Target) -> Result<()> {
         let call = &resolved.overrides;
@@ -1057,9 +1109,15 @@ impl Shot {
         let settings = &resolved.settings;
         if !matches!(settings.integrator, vork_scene::Integrator::Path(_)) { return Ok(()); }
         if world.render().settings.pinhole_instant != settings.pinhole_instant { return Ok(()); }
-        let outputs = Outputs::new(resolve_outputs(self.outputs.clone(), &scene.render.aovs));
+        let outputs = Outputs::new(resolve_outputs(self.outputs.clone(), &scene.render.aovs)?);
         let picture = delivery.picture(&paths, &outputs, self.replies(), self.gpu_only, target.png_depth(self.png_depth));
-        world.validate_medium_exposures(delivery.medium_requests(&picture, self.gpu_only), settings.samples, self.sample_window)
+        // This check uses the current view only for medium coverage. Vector
+        // needs the resolved camera and dimensions of the incoming installation.
+        let requests = delivery.medium_requests(&picture, self.gpu_only).map(|(request, mut outputs)| {
+            outputs.path_passes.vector = false;
+            (request, outputs)
+        });
+        world.validate_output_exposures(requests, settings.samples, self.sample_window)
             .map_err(scene_error)
     }
 
@@ -1140,12 +1198,12 @@ impl Shot {
         crate::failure::after_gpu(&loss, result)
     }
 
-    fn render_independent(self, renderer: Option<Arc<Renderer>>, loss: crate::failure::SessionLoss,
+    fn render_independent(self, renderer: Option<Arc<SessionRenderer>>, loss: crate::failure::SessionLoss,
         warnings: crate::warnings::Collector) -> Result<RenderedShot> {
         self.render_under(renderer, loss, warnings, SequenceRecovery::Off)
     }
 
-    fn render_under(self, renderer: Option<Arc<Renderer>>, loss: crate::failure::SessionLoss,
+    fn render_under(self, renderer: Option<Arc<SessionRenderer>>, loss: crate::failure::SessionLoss,
         warnings: crate::warnings::Collector, recovery: SequenceRecovery<'_>) -> Result<RenderedShot> {
         let call = self.resolve_call()?;
         let retained = renderer.map(|renderer| RetainedState { renderer, installed: None, canvas: None, progressive_slot: None });
@@ -1231,7 +1289,7 @@ impl Shot {
         }
         let audio_only = !out.is_empty() && out.iter().all(|p| Destination::of(p) == Destination::Audio);
         let erosion = (!audio_only && decoded.is_none()).then(|| {
-            crate::terrain_erosion::ErosionDevice::new(previous_renderer.as_deref(), crate::DeviceNeeds::ALL, loss.clone())
+            crate::terrain_erosion::ErosionDevice::new(previous_renderer.as_deref().map(|r| &**r), crate::DeviceNeeds::ALL, loss.clone())
         });
         let parse_start = Instant::now();
         let ResolvedCall { profile, overrides, settings } = call;
@@ -1366,13 +1424,14 @@ impl Shot {
         let raw_colors: std::collections::BTreeMap<_, _> = destinations.iter()
             .map(|destination| (destination.file.clone(), crate::output_device::RawColor::of(&scene, destination))).collect();
         let delivery_scene = DeliveryScene::from_scene(&scene);
+        delivery_scene.validate_vector_request(&outputs)?;
         let delivery_plan = plan_delivery(&delivery_scene, &out, &outputs, at.as_ref(),
             frame_start, frame_end, reply_pixels.is_some() || reply_ids.is_some(), png_depth, exr_codec)?;
         validate_sample_window(sample_window, &scene.render.settings, &delivery_scene)?;
         let DeliveryPlan { first: first_frame, last: last_frame, ref still, implicit_still, exr_rate, fps } = delivery_plan;
         if let SequenceRecovery::Repair(lease) = recovery { inputs.lease = Some(lease.clone()); }
         if let Some(retry) = retry {
-            let channels = resolve_outputs(outputs.clone(), &scene.render.aovs);
+            let channels = resolve_outputs(outputs.clone(), &scene.render.aovs)?;
             let range = first_frame as u32..=last_frame as u32;
             let command = retry.sequence_key(&profile_record, &overrides, &channels, &range)?;
             inputs.request = Some(crate::output_run::resume::Request::new(command));
@@ -1518,18 +1577,20 @@ impl Shot {
         let pipeline_timings_before: std::collections::BTreeMap<_, _> = previous_renderer.as_ref().filter(|_| device_reused)
             .map(|r| r.pipeline_timings().into_iter().collect()).unwrap_or_default();
         let shader_creation_start = previous_renderer.as_ref().filter(|_| device_reused).map_or(0, |r| crate::timing::creations(&r.device).len());
-        previous_renderer = previous_renderer.or_else(|| expansion_renderer.map(Arc::new));
+        previous_renderer = previous_renderer.or_else(|| expansion_renderer.map(SessionRenderer::new));
         let device_worker = scope.spawn(move || {
             loss.check()?;
-            let held = match previous_renderer {
+            let needs = match previous_renderer {
                 Some(renderer) if renderer.provides(needs) => return Ok(renderer),
-                Some(renderer) => match Arc::try_unwrap(renderer) {
-                    Ok(renderer) => Some(renderer),
-                    Err(renderer) => return renderer.beside(needs).map(Arc::new).map_err(setup),
-                },
-                None => None,
+                Some(renderer) if Arc::strong_count(&renderer) == 1 && Arc::strong_count(&renderer.0) == 1 => {
+                    let combined = renderer.needs.with(needs);
+                    drop(renderer);
+                    combined
+                }
+                Some(renderer) => return renderer.beside(needs).map(SessionRenderer::new).map_err(setup),
+                None => needs,
             };
-            Renderer::providing_in(held, needs, loss).map(Arc::new).map_err(setup)
+            Renderer::providing_in(None, needs, loss).map(SessionRenderer::new).map_err(setup)
         });
 
         let loop_still = still_index.filter(|_| !out.iter().any(|p| video_destination(p)));
@@ -1552,7 +1613,7 @@ impl Shot {
         }
         // HDR code values are written in 16 bits, whatever depth was asked for.
         let png_depth = target.png_depth(png_depth);
-        let outputs = Outputs::new(resolve_outputs(outputs, &scene.render.aovs));
+        let outputs = Outputs::new(resolve_outputs(outputs, &scene.render.aovs)?);
         let scene_parse_ms = parse_start.elapsed().as_secs_f64() * 1000.;
         let at = still.as_ref().map(|still| still.time);
         let [w, h] = scene.render.resolution;
@@ -1646,9 +1707,11 @@ impl Shot {
                             {
                                 plan.options.test_blas_triangle_limit = test_blas_triangle_limit;
                             }
+                            if cfg!(target_os = "macos") || kept || frame_budget.is_some() {
+                                plan.options.renderer_arc = Some(renderer.0.clone());
+                            }
                             if frame_budget.is_some() {
                                 plan.options.provisional_shaders = true;
-                                plan.options.renderer_arc = Some(renderer.clone());
                                 #[cfg(test)]
                                 {
                                     plan.options.variants = test_provisional_variants
@@ -1701,7 +1764,6 @@ impl Shot {
                                             .with_context(|| format!("update samples for {}", scene_path.display()))?;
                                         break 'install Ok((installed, plan.delivery, true, changed_view));
                                     }
-                                    // Release the stale installation before the new one allocates.
                                     drop(installed);
                                 }
                                 // Only fresh file-range installations can restore their producer
@@ -1757,7 +1819,7 @@ impl Shot {
                             installed.0.warn_shutter_copies(&profile.name, shutter_probe_indices(frames).map(&frame_request)
                                 .chain(still.as_ref().filter(|_| still_pass).map(|still| still.request.clone())));
                         }
-                        installed.0.validate_medium_exposures(delivery_plan.medium_requests(&picture, gpu_only),
+                        installed.0.validate_output_exposures(delivery_plan.medium_requests(&picture, gpu_only),
                             installed.0.render().settings.samples, sample_window).map_err(scene_error)?;
                         validate_simulation_requests(&installed.0, (0..frames).map(&frame_request)
                             .chain(still.as_ref().filter(|_| still_pass).map(|still| still.request.clone()))).map_err(scene_error)?;
@@ -2624,10 +2686,10 @@ impl Shot {
             let result = writer.finish();
             if output_result.is_ok() { output_result = result; }
         }
-        let (encoder_finish_ms, memory_frames, seq_denoise_busy_ms, seq_denoise_wait_ms) = rendered?;
+        let result = rendered.and_then(|timing| output_result.map(|()| timing));
+        let (encoder_finish_ms, memory_frames, seq_denoise_busy_ms, seq_denoise_wait_ms) = result?;
         denoise_busy_ms += seq_denoise_busy_ms;
         denoise_wait_ms += seq_denoise_wait_ms;
-        output_result?;
         renderer.errors.check().map_err(device)?;
         // Save completed pipelines without waiting for optional variants. The
         // one-shot exit finishes this save after all outputs have been delivered.
@@ -2785,6 +2847,7 @@ impl Shot {
                 "object_ids": &*installed.object_ids, "_internal": {"settings": installed.render().settings},
                 "denoiser": installed.render().settings.integrator.denoiser().and_then(|_| crate::denoise::device_kind(&renderer)),
             });
+            if outputs.has(Output::MaterialIndex) { meta["material_ids"] = serde_json::to_value(&installed.material_ids)?; }
             if !installed.light_groups.is_empty() {
                 if lg_frames.is_empty() {
                     meta["light_groups"] = installed.light_groups_meta_at_request(&vork_time::Request::Numeric(0.))?;
@@ -3479,6 +3542,33 @@ mod sidecar_tests {
     }
 
     #[test]
+    #[cfg(all(target_os = "linux", vork_private_tests))]
+    #[ignore = "requires Vulkan RT and pinned Slang"]
+    fn authored_surface_dispatch_preserves_exr_bytes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let scene = Path::new("../../scenes/agent-bench/glassworks/shot.json");
+        let mut session = worker::Worker::new();
+        session.open(worker::Source::File(scene))?;
+        // Glassworks is static. Submit one sample on the generic pipeline,
+        // then wait for a distinct surface executable before recording frame 1.
+        let (receipt, _) = session.render(Shot {
+            out: vec![dir.path().join("%06d.exr").into()],
+            profile: Some(vork_scene::Profile::load("std/path")?),
+            settings: serde_json::from_value(serde_json::json!({"samples":1,"seed":1,"denoise":false}))?,
+            frame_start: Some(0),
+            frame_end: Some(1),
+            test_settle_after_first_submit: true,
+            ..Default::default()
+        })?;
+        assert_eq!(receipt["samples"][0]["variants_pending"], true);
+        assert_eq!(receipt["samples"][1]["variants_pending"], false);
+        let generic = std::fs::read(dir.path().join("000000.exr"))?;
+        let direct = std::fs::read(dir.path().join("000001.exr"))?;
+        assert!(generic == direct, "authored surface specialization changed the EXR");
+        Ok(())
+    }
+
+    #[test]
     #[cfg(target_os = "linux")]
     #[ignore = "requires Vulkan RT and pinned Slang"]
     fn kept_clip_adopts_published_surface_on_the_next_frame() -> Result<()> {
@@ -3872,17 +3962,30 @@ mod sidecar_tests {
 mod channel_tests {
     use super::*;
     #[test]
+    fn authored_world_layer_names_only_collide_when_selected_together() {
+        let mist = "aov:mist".parse::<Output>().unwrap();
+        let declared = [vork_scene::v2::Aov { name: "mist".into(), kind: vork_scene::v2::AovType::Value }];
+        assert!(resolve_outputs(vec![Output::Mist, mist], &declared).is_ok());
+        for (name, pass) in [("Normal", Output::Normal), ("Position", Output::Position), ("Vector", Output::Vector), ("UV", Output::Uv), ("AO", Output::Ao), ("Mist", Output::Mist)] {
+            let authored = Output::Aov(name.into());
+            let aovs = [vork_scene::v2::Aov { name: name.into(), kind: vork_scene::v2::AovType::Value }];
+            assert!(resolve_outputs(vec![authored.clone()], &aovs).is_ok());
+            assert!(resolve_outputs(vec![pass.clone()], &aovs).is_ok());
+            assert!(resolve_outputs(vec![pass, authored], &aovs).unwrap_err().to_string().contains(name));
+        }
+    }
+    #[test]
     fn default_is_color_and_all_includes_declared_aovs() {
         let aovs = vec![
             vork_scene::v2::Aov { name: "heat".into(), kind: vork_scene::v2::AovType::Value },
             vork_scene::v2::Aov { name: "tint".into(), kind: vork_scene::v2::AovType::Color },
         ];
         let mut expected: Vec<Output> = Output::builtins().collect();
-        assert_eq!(resolve_outputs(Shot::default().outputs, &aovs), vec![Output::Color]);
+        assert_eq!(resolve_outputs(Shot::default().outputs, &aovs).unwrap(), vec![Output::Color]);
         expected.extend([Output::Aov("heat".into()), Output::Aov("tint".into())]);
-        assert_eq!(resolve_outputs(Vec::new(), &aovs), expected);
+        assert_eq!(resolve_outputs(Vec::new(), &aovs).unwrap(), expected);
         for explicit in [vec![Output::Color], vec![Output::Aov("heat".into())]] {
-            assert_eq!(resolve_outputs(explicit.clone(), &aovs), explicit);
+            assert_eq!(resolve_outputs(explicit.clone(), &aovs).unwrap(), explicit);
         }
     }
 }
@@ -3921,7 +4024,11 @@ fn validate_simulation_requests(scene:&InstalledScene,requests:impl Iterator<Ite
 pub(crate) fn check_timeline(scene: &InstalledScene) -> Result<()> {
     let frames = clip_frame_count(&scene.render)?;
     let requests = || (0..frames).map(|index| vork_time::Request::Frame(index as u32, scene.render.fps));
-    scene.validate_medium_exposures(requests().map(|request| (request, scene.readback)),
+    // Allocation inherited from the last delivery is a preparation hint. Only
+    // an explicit delivery request certifies Vector for its selected frames.
+    let mut outputs = scene.readback;
+    outputs.path_passes.vector = false;
+    scene.validate_output_exposures(requests().map(|request| (request, outputs)),
         scene.render.settings.samples, None).map_err(scene_error)?;
     validate_simulation_requests(scene, requests()).map_err(scene_error)
 }

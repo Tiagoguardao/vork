@@ -18,6 +18,7 @@ pub(crate) struct Recorder<'a> {
     pub camera_instances: Option<&'a wgpu::Buffer>,
     pub compute: Option<&'a wgpu::Buffer>,
     pub point_commands: Option<&'a wgpu::Buffer>,
+    pub geometry: &'a pipelines::GeometrySnapshot,
     pub s: &'a InstalledScene,
     pub graph: &'a crate::graph::Graph,
     pub included: Option<&'a [bool]>,
@@ -149,7 +150,7 @@ impl Recorder<'_> {
                 s.pipelines.field_controls || s.pipelines.software_raster,
             );
             geometry_key.1 = geometry_key.1.remap_control_program(&s.control_groups);
-            b.set_pipeline(s.geometry_pipelines[&geometry_key].current(true));
+            b.set_pipeline(self.geometry.current(&s.geometry_pipelines, geometry_key));
             b.set_vertex_buffer(
                 0,
                 self.deforms[i].as_ref().map_or_else(

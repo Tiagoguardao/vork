@@ -67,6 +67,8 @@ struct ExposureSamples<'a> {
     sequence_count: usize,
     clock: ShutterClock<'a>,
     nominal_controls: bool,
+    compositor_controls: bool,
+    vector_endpoints: Vec<Request>,
     requests: Vec<Request>,
     times: Vec<f32>,
 }
@@ -85,20 +87,23 @@ impl<'a> ExposureSamples<'a> {
         } else { (0, sequence_count) };
         let span = shutter.map_or(0., |value| value.shutter / scene.render.fps.as_f32());
         // Geometric controls use one unjittered native-resolution pass at nominal time.
-        let path_compositor_controls = scene.plan.effects.path
-            && !scene.render.compositor.is_empty()
+        let compositor_controls = !scene.render.compositor.is_empty()
             && crate::compositor::dependencies(&scene.compositor, &scene.render.compositor).0.controls();
-        let nominal_controls = crate::plan::nominal_control_pass(count as u32, scene.plan.effects.path,
+        let vector = outputs.path_passes.vector && !shutter.is_some_and(|value| value.shutter > 0.);
+        let nominal_controls = vector || crate::plan::nominal_control_pass(count as u32, scene.plan.effects.path,
             shutter.is_some_and(|value| value.shutter > 0.))
-            && (outputs.depth_ids || outputs.normals || outputs.motion
-                || outputs.float.depth || outputs.float.normals || outputs.float.motion
-                || path_compositor_controls);
+            && (outputs.has_controls() || compositor_controls);
         let clock = ShutterClock::new(scene, request, time, shutter, exposure_cut, span)?;
+        let mut vector_endpoints = Vec::new();
+        if vector {
+            vector_endpoints.extend(scene.vector_endpoints(request)?);
+        }
         let requests: Vec<_> = (0..count)
             .map(|index| clock.request_at(2 * crate::sampling::shutter_index(index, sequence_count) as u64 + 1, 2 * sequence_count as u64))
+            .chain((0..vector_endpoints.len()).map(|_| Ok(request.clone())))
             .chain(nominal_controls.then(|| Ok(request.clone()))).collect::<Result<_>>()?;
         let times = requests.iter().map(Request::numeric).collect::<Result<_>>()?;
-        Ok(Self { first, count, sequence_count, clock, nominal_controls, requests, times })
+        Ok(Self { first, count, sequence_count, clock, nominal_controls, compositor_controls, vector_endpoints, requests, times })
     }
 
     fn validate_medium(&self, scene: &InstalledScene) -> Result<()> {
@@ -146,11 +151,51 @@ impl<'a> ShutterClock<'a> {
 }
 
 impl InstalledScene {
-    /// The primary view writes colour, so path sampling uses the full exposure
-    /// budget. The optional controls pass has its own nominal sample.
-    pub(crate) fn validate_medium_exposures(&self, requests: impl Iterator<Item = (Request, ReadbackOutputs)>,
+    fn vector_endpoints(&self, request: &Request) -> Result<[Request; 2]> {
+        Ok([request.previous(self.render.fps)?,
+            Request::Exact(request.exact()?.add(&Germ::point(self.render.fps.exact().recip())))])
+    }
+
+    fn validate_vector(&self, nominal: &Request, endpoints: &[Request]) -> Result<()> {
+        if self.scene.propagation.is_some() {
+            return Err(anyhow::anyhow!("Vector requires straight propagation; remove authored propagation or omit the Vector pass")
+                .context(crate::failure::FailureKind::Usage));
+        }
+        if let Some(compute) = self.compute.as_ref().filter(|compute| compute.has_simulation()) {
+            for endpoint in endpoints {
+                compute.validate_request(endpoint)?;
+            }
+        }
+        // Camera optics and focus can change at each endpoint.
+        // Validate the three requests before entering the frame recording transaction.
+        let [w, h] = self.render.resolution;
+        let aspect = w as f32 / h as f32;
+        let mut scratch = None;
+        for request in std::iter::once(nominal).chain(endpoints) {
+            let index = self.animation.camera_at_request(request, self.camera)?;
+            if self.animation.has_clocks() && !self.animation.camera_presence_at(&request.exact()?, std::iter::once(index))? {
+                return Err(anyhow::anyhow!("Vector endpoint camera {:?} is absent at {} s; select a camera present at each adjacent frame or omit Vector",
+                    self.nodes[index].node.name, request.numeric()?).context(crate::failure::FailureKind::Usage));
+            }
+            let state = if self.nodes[index].dynamic {
+                let (samples, nodes, worlds) = scratch.get_or_insert_with(|| (
+                    self.animation.samples(), crate::values::sample_storage(&self.nodes), self.nodes.iter().map(|node| node.world).collect::<Vec<_>>()));
+                crate::values::sample_vector_pose(self, request, index, samples, nodes, worlds)?;
+                nodes[index].as_ref().unwrap_or(&self.nodes[index])
+            } else {
+                &self.nodes[index]
+            };
+            if crate::values::try_camera_projection(state, aspect)?.is_none() {
+                return Err(anyhow::anyhow!("Vector requires a calibrated camera projection at both frame endpoints; camera {:?} has none at {} s",
+                    state.node.name, request.numeric()?).context(crate::failure::FailureKind::Usage));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_output_exposures(&self, requests: impl Iterator<Item = (Request, ReadbackOutputs)>,
         budget: u32, window: Option<crate::shot::SampleWindow>) -> Result<()> {
-        if self.medium_certified_times.is_none() { return Ok(()); }
+        if self.medium_certified_times.is_none() && !self.readback.path_passes.vector { return Ok(()); }
         let animated = !self.render.settings.pinhole_instant && self.animation.has_shutter_animation();
         let mut samples = animated.then(|| self.animation.samples());
         for (request, outputs) in requests {
@@ -161,11 +206,15 @@ impl InstalledScene {
             } else { &self.render };
             let shutter = crate::plan::effective_shutter(render);
             if shutter.is_none_or(|value| value.shutter == 0.) {
+                if outputs.path_passes.vector {
+                    self.validate_vector(&request, &self.vector_endpoints(&request)?)?;
+                }
                 self.validate_medium_time(time)?;
                 continue;
             }
             ensure!(shutter.is_some_and(|value| value.shutter.is_finite() && value.shutter >= 0.),
                 "animated shutter must be nonnegative and finite");
+            if self.medium_certified_times.is_none() { continue; }
             let exposure = ExposureSamples::new(self, &request, time, shutter,
                 self.exposure_has_cut(&request)?, budget as usize,
                 crate::plan::has_per_sample_exposure(render, true), window, outputs)?;
@@ -174,6 +223,16 @@ impl InstalledScene {
         Ok(())
     }
 }
+
+/// The exposure completed, but its displacement cannot be represented in the output.
+#[derive(Debug)]
+pub(crate) struct VectorReadbackError;
+impl std::fmt::Display for VectorReadbackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Vector has no finite pixel displacement for a visible surface at an adjacent camera projection; adjust the camera or omit Vector")
+    }
+}
+impl std::error::Error for VectorReadbackError {}
 
 /// Sticky per-view pixel flags share the existing packed output buffer.
 pub(crate) fn invalid_pixel_bitmap_bytes(pixels: u64) -> u64 {
@@ -578,6 +637,7 @@ pub struct FrameSlot {
     pub(crate) nominal_frame: u32,
     pub(crate) nominal_request: vork_time::Request,
     pub(crate) sample_request: vork_time::Request,
+    pub(crate) vector_endpoint_flags: u32,
     pub(crate) previous_request: vork_time::Request,
     pub(crate) exposure_cut: bool,
     propagation_motion: bool,
@@ -600,6 +660,7 @@ pub struct FrameSlot {
     /// shutter-open solver state (multi-frame clip, still pass, or kept session).
     pub(crate) retain_simulation_checkpoint: bool,
     pub(crate) compute_commands: Option<wgpu::Buffer>,
+    pub(crate) geometry: crate::pipelines::GeometrySnapshot,
     pub(crate) view: ViewState,
     /// Native-resolution view for control outputs under temporal upsampling,
     /// created on first use; it shares the main view's packed planes (same transient).
@@ -691,7 +752,7 @@ pub struct FrameSlot {
     pub(crate) captured_denoised: Option<crate::denoise::DenoisedCapture>,
     pub(crate) captured_uniform: Option<crate::Uniform>,
     pub(crate) nominal_uniform: Option<crate::Uniform>,
-    defer_compositor: bool,
+    nominal_compositor: bool,
     defer_noisy_saved: bool,
     pub(crate) captured_compositor: Option<crate::compositor::SequenceSnapshot>,
     compositor_snapshot_pool: Vec<crate::compositor::SequenceSnapshot>,
@@ -836,6 +897,17 @@ pub struct PathPassOutputs {
     pub variance: bool,
     /// Exported OIDN/denoiser guides (`denoising_albedo`, `denoising_normal`).
     pub denoise_guides: bool,
+    /// Exposure-averaged first-surface normal in world space.
+    pub world_normal: bool,
+    /// World position of the first exposure sample at the visible surface.
+    pub position: bool,
+    pub vector: bool,
+    pub uv: bool,
+    pub ao: bool,
+    pub material_index: bool,
+    pub sample_count: bool,
+    pub mist: bool,
+    pub lobe_colors: bool,
     /// Extra denoiser guides (`roughness`, `specular_hit_distance`, `bounce_albedo`, `bounce_normal`).
     pub extra_guides: bool,
 }
@@ -844,15 +916,33 @@ impl PathPassOutputs {
         lighting: false,
         variance: false,
         denoise_guides: false,
+        world_normal: false,
+        position: false,
+        vector: false,
+        uv: false,
+        ao: false,
+        material_index: false,
+        sample_count: false,
+        mist: false,
+        lobe_colors: false,
         extra_guides: false,
     };
     pub fn any(self) -> bool {
-        self.lighting || self.variance || self.denoise_guides || self.extra_guides
+        self.lighting || self.variance || self.denoise_guides || self.world_normal || self.position || self.vector || self.uv || self.ao || self.material_index || self.mist || self.sample_count || self.lobe_colors || self.extra_guides
     }
     pub fn contains(self, other: Self) -> bool {
         (self.lighting || !other.lighting)
             && (self.variance || !other.variance)
             && (self.denoise_guides || !other.denoise_guides)
+            && (self.world_normal || !other.world_normal)
+            && (self.position || !other.position)
+            && (self.vector || !other.vector)
+            && (self.uv || !other.uv)
+            && (self.ao || !other.ao)
+            && (self.material_index || !other.material_index)
+            && (self.sample_count || !other.sample_count)
+            && (self.mist || !other.mist)
+            && (self.lobe_colors || !other.lobe_colors)
             && (self.extra_guides || !other.extra_guides)
     }
 }
@@ -902,7 +992,7 @@ impl ReadbackOutputs {
         self.color || self.color16 || self.depth_ids || self.normals || self.motion || self.aovs || self.light_groups || self.cryptomatte || self.path_passes.any() || self.float.any()
     }
     pub(crate) fn has_controls(self) -> bool {
-        self.depth_ids || self.normals || self.motion
+        self.depth_ids || self.normals || self.motion || self.path_passes.material_index
             || self.float.depth || self.float.normals || self.float.motion
     }
     /// Every plane `other` requests is one of these.
@@ -951,6 +1041,10 @@ pub struct FrameOutput {
     pub roughness: Option<Vec<f32>>,
     /// Multi-sample averaged specular/transmission first-bounce hit distance in metres.
     pub specular_hit_distance: Option<Vec<f32>>,
+    /// Exposure-averaged first-surface normal in world space.
+    pub world_normal: Option<Vec<[f32; 3]>>,
+    /// World position of the first exposure sample at the visible surface.
+    pub position: Option<Vec<[f32; 3]>>,
     /// First-rough-bounce albedo guide through smooth mirrors/glass.
     pub bounce_albedo: Option<Vec<[f32; 3]>>,
     /// First-rough-bounce world-space shading normal guide.
@@ -981,6 +1075,13 @@ pub struct FrameOutput {
     /// Signed normalized view-space normals; zero for background.
     pub normals_f32: Option<Vec<[f32; 3]>>,
     /// Current minus previous pixel position; +x right, +y down.
+    pub lobe_colors: Option<[Vec<[f32; 3]>; 3]>,
+    pub material_index: Option<Vec<f32>>,
+    pub sample_count: Option<Vec<f32>>,
+    pub mist: Option<Vec<f32>>,
+    pub ao: Option<Vec<[f32; 3]>>,
+    pub uv: Option<Vec<[f32; 3]>>,
+    pub vector: Option<Vec<[f32; 4]>>,
     pub motion_f32: Option<Vec<[f32; 2]>>,
     pub camera: serde_json::Value,
     pub exposure: Option<crate::Exposure>,
@@ -1000,6 +1101,7 @@ pub struct FrameReadback {
 }
 struct ReadbackLease {
     neutral_motion: bool,
+    shutter_vector_zero: bool,
     // Multiple output destinations may read this mapped staging buffer concurrently
     // on the shared output Rayon pool (`ExrDirect` runs parallel scanline compression
     // while another writer unpacks the same frame). `wgpu::Buffer::get_mapped_range`
@@ -1019,6 +1121,14 @@ struct ReadbackLease {
     lighting_base: Option<usize>,
     variance_base: Option<usize>,
     denoise_guides_base: Option<usize>,
+    world_normal_base: Option<usize>,
+    uv_base: Option<usize>,
+    ao_base: Option<usize>,
+    material_index_base: Option<usize>,
+    sample_count_base: Option<usize>,
+    mist_base: Option<usize>,
+    lobe_colors_base: Option<usize>,
+    position_base: Option<usize>,
     extra_guides_base: Option<usize>,
     /// First display staging plane; it holds RGBA16 after the display stage.
     display_base: Option<usize>,
@@ -1138,6 +1248,7 @@ impl FrameReadback {
             },
             readback: Some(std::sync::Arc::new(ReadbackLease {
                 neutral_motion: false,
+                shutter_vector_zero: false,
                 buffer,
                 pixel_count,
                 outputs,
@@ -1152,6 +1263,14 @@ impl FrameReadback {
                 lighting_base: None,
                 variance_base: None,
                 denoise_guides_base: None,
+                world_normal_base: None,
+                uv_base: None,
+                ao_base: None,
+                material_index_base: None,
+                sample_count_base: None,
+                mist_base: None,
+                lobe_colors_base: None,
+                position_base: None,
                 extra_guides_base: None,
                 display_base: None,
                 has_catchers: false,
@@ -1173,6 +1292,8 @@ impl FrameReadback {
             denoising_normal: None,
             roughness: None,
             specular_hit_distance: None,
+            world_normal: None,
+            position: None,
             bounce_albedo: None,
             bounce_normal: None,
             bounce_count: None,
@@ -1190,6 +1311,13 @@ impl FrameReadback {
             noisy_rgba: None,
             depth_f32: None,
             normals_f32: None,
+            lobe_colors: None,
+            material_index: None,
+            sample_count: None,
+            mist: None,
+            ao: None,
+            uv: None,
+            vector: None,
             motion_f32: None,
             camera: self.camera.into_value(),
             exposure: self.exposure,
@@ -1280,6 +1408,17 @@ impl FrameReadback {
             if raw.outputs.float.motion {
                 output.motion_f32 = Some(read_planes_array::<2>(&mapped, constants::FLOAT_MOTION_PLANE, count));
             }
+            if raw.outputs.path_passes.vector {
+                output.vector = Some(if raw.neutral_motion || raw.shutter_vector_zero {
+                    vec![[0.; 4]; count]
+                } else {
+                    let vectors = read_planes_array::<4>(&mapped, constants::FLOAT_OUTPUT_PLANES as usize, count);
+                    if vectors.iter().flatten().any(|value| !value.is_finite()) {
+                        return Err(anyhow::Error::new(VectorReadbackError).context(crate::failure::FailureKind::Usage));
+                    }
+                    vectors
+                });
+            }
             if raw.outputs.aovs {
                 for (i,aov) in raw.aovs.iter().enumerate() {
                     if aov.name=="shadow_catcher" && !raw.has_catchers {continue;}
@@ -1338,6 +1477,52 @@ impl FrameReadback {
                 if let Some(base) = raw.denoise_guides_base {
                     output.denoising_albedo = Some(read_planes_array::<3>(&mapped, base, count));
                     output.denoising_normal = Some(read_planes_array::<3>(&mapped, base + 3, count));
+                }
+            }
+            if raw.outputs.path_passes.lobe_colors {
+                let base = raw.lobe_colors_base.context("lobe colour planes missing")?;
+                output.lobe_colors = Some(std::array::from_fn(|lobe| read_planes_array::<3>(&mapped, base + lobe*3, count)));
+            }
+            if raw.outputs.path_passes.mist {
+                let base = raw.mist_base.context("mist plane missing")?;
+                output.mist = Some(read_plane_f32(&mapped, base, count));
+            }
+            if raw.outputs.path_passes.sample_count {
+                let base = raw.sample_count_base.context("sample count plane missing")?;
+                output.sample_count = Some(read_plane_f32(&mapped, base, count));
+            }
+            if raw.outputs.path_passes.material_index {
+                let base = raw.material_index_base.context("material index plane missing")?;
+                output.material_index = Some(read_plane_f32(&mapped, base, count));
+            }
+            if raw.outputs.path_passes.ao {
+                let base = raw.ao_base.context("AO plane missing")?;
+                output.ao = Some(read_planes_array::<3>(&mapped, base, count));
+            }
+            if raw.outputs.path_passes.uv {
+                let base = raw.uv_base.context("UV readback plane missing")?;
+                let mut uv = read_planes_array::<3>(&mapped, base, count);
+                for (pixel, [u, v, coverage]) in uv.iter_mut().enumerate() {
+                    ensure!(u.is_finite() && v.is_finite() && coverage.is_finite(),
+                        "UV pass overflow at pixel {pixel}; reduce texture coordinate magnitude");
+                    // A finite importance-weighted estimate can exceed full coverage.
+                    // Preserve the unassociated texture coordinate at that boundary.
+                    if *coverage > 1. {
+                        *u /= *coverage;
+                        *v /= *coverage;
+                        *coverage = 1.;
+                    }
+                }
+                output.uv = Some(uv);
+            }
+            if raw.outputs.path_passes.world_normal {
+                if let Some(base) = raw.world_normal_base {
+                    output.world_normal = Some(read_planes_array::<3>(&mapped, base, count));
+                }
+            }
+            if raw.outputs.path_passes.position {
+                if let Some(base) = raw.position_base {
+                    output.position = Some(read_planes_array::<3>(&mapped, base, count));
                 }
             }
             if raw.outputs.path_passes.extra_guides {
@@ -1446,7 +1631,7 @@ impl FrameSlot {
             && self.view.float_output == (precision == ReadbackPrecision::Float)
             && self.view.gi_ready == gi_ready
             && self.view.reflections_ready == reflections_ready
-            && self.view.geometry_pending == s.pending_geometry_shaders()
+            && !self.geometry.stale(&s.geometry_pipelines)
             && self.volume_endpoints == Self::static_volume_endpoints(s)
     }
 
@@ -1465,7 +1650,7 @@ impl FrameSlot {
         self.captured_denoised = None;
         self.captured_uniform = None;
         self.nominal_uniform = None;
-        self.defer_compositor = false;
+        self.nominal_compositor = false;
         self.defer_noisy_saved = false;
         self.clear_sequence_snapshots();
     }
@@ -1555,9 +1740,11 @@ impl FrameSlot {
             ty: wgpu::QueryType::Timestamp,
             count: timing::count(),
         });
+        let geometry = crate::pipelines::GeometrySnapshot::capture(&s.geometry_pipelines);
         let view = ViewState::new(
             s,
             r,
+            &geometry,
             &s.render,
             precision,
             &s.graph.views.entries[s.graph.views.camera],
@@ -1595,6 +1782,7 @@ impl FrameSlot {
         };
         // Shadow bundles see the complete scene, independent of the visible subtree.
         let recorder = crate::bundles::Recorder {
+            geometry: &geometry,
             shadow_bind: &shadow_bind,
             graph: &s.graph,
             transparent_instances: None,
@@ -1701,6 +1889,7 @@ impl FrameSlot {
                 wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             )),
             view,
+            geometry,
             controls: None,
             shutter_view: None,
             capture_images: false,
@@ -1722,6 +1911,7 @@ impl FrameSlot {
             nominal_frame: 0,
             nominal_request: vork_time::Request::Numeric(0.),
             sample_request: vork_time::Request::Numeric(0.),
+            vector_endpoint_flags: 0,
             previous_request: vork_time::Request::Numeric(0.),
             exposure_cut: false,
             exposure_shutter: s.render.motion_blur.clone(),
@@ -1777,7 +1967,7 @@ impl FrameSlot {
             captured_denoised: None,
             captured_uniform: None,
             nominal_uniform: None,
-            defer_compositor: false,
+            nominal_compositor: false,
             defer_noisy_saved: false,
             captured_compositor: None,
             compositor_snapshot_pool: Vec::new(),
@@ -1903,6 +2093,11 @@ impl FrameSlot {
             crate::warnings::dropped("propagation_motion", serde_json::json!({"channel":"motion","propagation":"curved"}), format!("warning: ignored image motion under authored curved propagation; motion output is zero, sampled shutter blur is retained"));
             self.warned_propagation_motion=true;
         }
+        // Direct slot resubmission can bypass matches_shot. Invalidate the
+        // cached output and every dependent bundle together before reuse.
+        if self.geometry.stale(&s.geometry_pipelines) {
+            s.refresh_frame_slot(r, self)?;
+        }
         if !self.sequence_capture && let Some(done) = &self.completed {
             if done.nominal_frame == index && done.nominal_request == self.nominal_request && done.time == time && done.outputs.contains(outputs) && outputs.contains(done.outputs)
                 && done.profile == self.profile && done.write_color == self.write_color
@@ -1946,6 +2141,7 @@ impl FrameSlot {
         ViewState::new(
             s,
             r,
+            &self.geometry,
             render,
             if self.view.float_output {
                 ReadbackPrecision::Float
@@ -2042,12 +2238,12 @@ impl FrameSlot {
         self.submitted_time = time;
         for view in std::iter::once(&mut self.view)
             .chain(self.image_views.iter_mut().chain(&mut self.seed_views).map(|capture| &mut capture.view)) {
-            view.refresh_variants(s, r)?;
+            view.refresh_variants(s, r, &self.geometry)?;
         }
         // The encoders below choose each drawn pipeline by this same pending state.
         self.path_kernel = s.path.as_ref().map(|_| "staged path engine");
         ensure!(
-            !outputs.float.any() || self.view.float_output,
+            !(outputs.float.any() || outputs.path_passes.vector) || self.view.float_output,
             "float channels require a Float precision frame slot"
         );
         ensure!(
@@ -2064,11 +2260,14 @@ impl FrameSlot {
         let per_sample_exposure = color_enabled && crate::plan::has_per_sample_exposure(&exposure_render, true);
         let exposure = ExposureSamples::new(s, &self.nominal_request, time, shutter, exposure_cut,
             if color_enabled { exposure_samples as usize } else { 1 }, per_sample_exposure, self.sample_window, outputs)?;
+        if !exposure.vector_endpoints.is_empty() {
+            s.validate_vector(&self.nominal_request, &exposure.vector_endpoints)?;
+        }
         exposure.validate_medium(s)?;
         if let Some(takes) = s.compute.as_ref().and_then(|compute| compute.takes.as_ref()) {
             takes.warn_unfaithful_holds(&exposure.requests[exposure.first..])?;
         }
-        let ExposureSamples { first, count, sequence_count, clock, nominal_controls,
+        let ExposureSamples { first, count, sequence_count, clock, nominal_controls, compositor_controls, vector_endpoints,
             requests: sample_requests, times: sample_times } = exposure;
         let span = clock.span;
         let request_at = |numerator, denominator| clock.request_at(numerator, denominator);
@@ -2121,12 +2320,7 @@ impl FrameSlot {
         self.captured_denoised = None;
         self.captured_uniform = None;
         self.nominal_uniform = None;
-        self.defer_compositor = color_enabled
-            && !self.sequence_capture
-            && nominal_controls
-            && s.plan.effects.path
-            && !s.render.compositor.is_empty()
-            && crate::compositor::dependencies(&s.compositor, &s.render.compositor).0.controls();
+        self.nominal_compositor = color_enabled && nominal_controls && compositor_controls;
         self.defer_noisy_saved = false;
         if let Some(unused) = self.captured_compositor.take() {
             self.compositor_snapshot_pool.push(unused);
@@ -2146,12 +2340,12 @@ impl FrameSlot {
         // Native Metal validation can split each pass into command buffers.
         // Bound deferred exposures below the queue's unsubmitted-buffer budget;
         // larger exposures use the existing submission-ordered streaming path.
-        let samples = count + usize::from(nominal_controls);
+        let samples = count + usize::from(nominal_controls) + vector_endpoints.len();
         ensure!(samples as u64 <= s.plan.samples,
             "frame records {samples} sample passes but install reserved upload and timestamp regions for {}", s.plan.samples);
         let direct_batch = if color_enabled { self.view.direct_accumulate_batch() } else { None };
         let step_count = if let Some(b) = direct_batch {
-            first + count.div_ceil(b) - first / b + usize::from(nominal_controls)
+            first + count.div_ceil(b) - first / b + usize::from(nominal_controls) + vector_endpoints.len()
         } else {
             samples
         };
@@ -2241,7 +2435,8 @@ impl FrameSlot {
             .unwrap_or_default();
         let mut producer_exposure = s.compute.as_ref().map(|compute| crate::compute::ExposureGuard::new(compute, &r.queue));
         if let Some(compute) = &s.compute {
-            let previous = sample_requests.iter().map(|request| {
+            let previous = sample_requests.iter().enumerate().map(|(i, request)| {
+                if let Some(endpoint) = i.checked_sub(count).and_then(|j| vector_endpoints.get(j)) { return Ok(endpoint.clone()); }
                 if self.exposure_cut { Ok(request.clone()) } else { request.previous(s.render.fps) }
             }).collect::<Result<Vec<_>>>()?;
             let mut wanted = self.sparse_exposure_requests(s, &sample_requests, first, &volume_samples)?;
@@ -2322,7 +2517,7 @@ impl FrameSlot {
                 }
             }
             if i > first && s.path.is_some() && self.view.variants_pending() {
-                self.view.refresh_variants(s, r)?;
+                self.view.refresh_variants(s, r, &self.geometry)?;
             }
             self.view.sample_index = i;
             self.view.sample_batch_count = batch_count;
@@ -2396,25 +2591,41 @@ impl FrameSlot {
             self.view.sample_count = count;
         }
         if nominal_controls && !self.aborted_by_stop {
-            if let Some(compute)=&s.compute {
-                compute.consume_request(&mut compute.cursor.lock().expect("compute cursor poisoned"),self.nominal_request.clone())?;
-            }
             let color_enabled = self.view.color_enabled;
             self.view.nominal_sample = true;
-            self.sample_segments.set_stop(None);
-            self.view.sample_index = count;
-            self.view.sample_batch_count = 1;
-            if batch && deferred_queries {
-                self.queries = self.sample_queries[query_slot].clone();
-            }
             self.view.color_enabled = false;
-            self.sample_request=self.nominal_request.clone();
-            let encoder = self.encode_sample(s, r, query_slot, time, time, None, None, false, read_pixels, &mut shadow_changes, &mut image_changes, batch, true, recording.take())?;
-            self.gpu_check(r)?;
-            recording = self.finish_sample(r, encoder, finish_workers.as_mut(), group_ends[query_slot], validation_group_size);
-            cpu += self.cpu_ms;
-            prep += self.prep_ms;
-            finish += self.finish_ms;
+            self.sample_segments.set_stop(None);
+            let viewer_cut = self.exposure_cut;
+            let deferred = self.nominal_compositor;
+            for i in 0..=vector_endpoints.len() {
+                let endpoint = vector_endpoints.get(i);
+                let ordinary = endpoint.is_none();
+                self.vector_endpoint_flags = match (ordinary, i) {
+                    (true, _) => 0,
+                    (false, 0) => vork_slang::registry::OUTPUT_VECTOR_PREVIOUS,
+                    _ => vork_slang::registry::OUTPUT_VECTOR_NEXT,
+                };
+                if let Some(endpoint) = endpoint { self.previous_request = endpoint.clone(); }
+                self.exposure_cut = ordinary && viewer_cut;
+                self.nominal_compositor = ordinary && deferred;
+                self.view.sample_index = count + i;
+                self.view.sample_batch_count = 1;
+                if batch && deferred_queries {
+                    self.queries = self.sample_queries[query_slot].clone();
+                }
+                self.sample_request = self.nominal_request.clone();
+                if let Some(compute) = &s.compute {
+                    compute.consume_request(&mut compute.cursor.lock().expect("compute cursor poisoned"),self.nominal_request.clone())?;
+                }
+                let encoder = self.encode_sample(s, r, query_slot, time, time, None, None, false, ordinary && read_pixels, &mut shadow_changes, &mut image_changes, batch, ordinary, recording.take())?;
+                self.gpu_check(r)?;
+                recording = self.finish_sample(r, encoder, finish_workers.as_mut(), group_ends[query_slot], validation_group_size);
+                cpu += self.cpu_ms;
+                prep += self.prep_ms;
+                finish += self.finish_ms;
+                if !ordinary { self.pending = false; }
+                query_slot += 1;
+            }
             self.view.nominal_sample = false;
             self.view.color_enabled = color_enabled;
         }
@@ -2647,13 +2858,22 @@ impl FrameSlot {
         });
         // CaptureView owns the complete dependency comparison. Equal numeric
         // poses can still select different exact footage/environment frames.
-        let mut capture = self.capture_images && !self.image_views.is_empty();
+        // Zero-shutter Vector controls select the nominal sample's surface.
+        // Its capture textures already exist from the ordinary sample above.
+        let mut capture = self.vector_endpoint_flags == 0 && self.capture_images && !self.image_views.is_empty();
         let seed = capture && s.plan.effects.image_feedback;
         if seed { probes = s.probes.is_some(); }
         let mut seed_views = std::mem::take(&mut self.seed_views);
         let mut image_views = std::mem::take(&mut self.image_views);
         let mut image_dirty = if capture { vec![false; image_views.len()] } else { Vec::new() };
         if capture {
+            // Slots share capture textures and their input history. Compare
+            // the recording that will draw, even if a worker has since published
+            // or another slot performed the refresh.
+            if image_changes.capture_geometry != self.geometry {
+                image_changes.invalidate_captures();
+                image_changes.capture_geometry.clone_from(&self.geometry);
+            }
             let lighting_revisions = [
                 shadow_changes.revision(values::LightingKey::Probes),
                 shadow_changes.revision(values::LightingKey::Fibre),
@@ -2981,7 +3201,7 @@ impl FrameSlot {
             fibre:seed || shadow_changes.dirty(values::LightingKey::Fibre)
                 || (material_attributes_changed && s.fibre.is_some()),
             images: capture,
-            pixels: read_pixels,
+            pixels: read_pixels || self.vector_endpoint_flags != 0,
         };
         use crate::graph::Pass;
         let recording = self.view.recording();
@@ -2992,6 +3212,9 @@ impl FrameSlot {
         // capturing the exposure to size its replacement and validate the solver,
         // skipping Path and downstream picture/output passes for the discarded frame.
         let needs_sparse_redo = self.volume_generations.needs_sparse_redo();
+        // Sequence denoising needs the same nominal inputs, but resolves colour separately.
+        let defer_compositor = self.nominal_compositor && !self.sequence_capture;
+        let capture_at_nominal = s.plan.effects.path || self.nominal_compositor;
         for step in &recording.steps {
             if !self.view.nominal_sample && (self.sample_segments.stop_aborted() || self.stop_still.as_ref().is_some_and(|flag| flag.requested())) {
                 self.aborted_by_stop = true;
@@ -3002,7 +3225,9 @@ impl FrameSlot {
                 | Pass::Resolve | Pass::AovResolve | Pass::Readback) {
                 continue;
             }
-            let run_deferred_compositor = self.defer_compositor && self.view.nominal_sample && step.pass == Pass::Compositor;
+            let run_deferred_compositor = defer_compositor && self.view.nominal_sample && step.pass == Pass::Compositor;
+            if self.vector_endpoint_flags != 0 && matches!(step.pass, Pass::Compositor | Pass::Denoise | Pass::Readback) { continue; }
+            if step.is_position_transport() && !self.view.readback_outputs.path_passes.position { continue; }
             if !(bits.runs(step.run) || run_deferred_compositor) || !step.has_path_work(sample, self.view.nominal_sample) {
                 continue;
             }
@@ -3015,7 +3240,7 @@ impl FrameSlot {
             {
                 continue;
             }
-            if self.defer_compositor
+            if defer_compositor
                 && !self.view.nominal_sample
                 && bits.final_sample
                 && matches!(step.pass, Pass::Compositor | Pass::Resolve)
@@ -3058,7 +3283,7 @@ impl FrameSlot {
             // before recording timestamp spans so Vulkan never waits on
             // unwritten compositor queries.
             if self.sequence_capture && step.pass == Pass::Compositor {
-                if !s.plan.effects.path {
+                if !capture_at_nominal {
                     if let Some(targets) = &self.view.sequence_compositor {
                         let snapshot = crate::compositor::SequenceSnapshot::capture(
                             r,
@@ -3219,7 +3444,8 @@ impl FrameSlot {
                     result?;
                 }
                 Pass::Resolve => {
-                    if self.sequence_capture && self.view.nominal_sample && s.plan.effects.path
+                    if self.vector_endpoint_flags == 0 && self.sequence_capture && self.view.nominal_sample
+                        && capture_at_nominal
                         && let Some(targets) = &self.view.sequence_compositor
                     {
                         let snapshot = crate::compositor::SequenceSnapshot::capture(
@@ -3232,7 +3458,7 @@ impl FrameSlot {
                             self.compositor_snapshot_pool.push(previous);
                         }
                     }
-                    if self.defer_compositor && self.view.nominal_sample
+                    if defer_compositor && self.view.nominal_sample
                         && let (Some(captured), Some(mut nominal)) = (self.captured_uniform, self.nominal_uniform)
                     {
                         let color_mask = constants::OUTPUT_GPU_COLOR
@@ -3251,7 +3477,7 @@ impl FrameSlot {
                         );
                         encoder.copy_buffer_to_buffer(&staging, 0, &self.view.uniform, 0, staging.size());
                     }
-                    if (noisy_saved || (self.defer_compositor && self.view.nominal_sample && self.defer_noisy_saved))
+                    if (noisy_saved || (defer_compositor && self.view.nominal_sample && self.defer_noisy_saved))
                         && let Some(raw) = &self.view.post.noisy_accumulation
                     {
                         encoder.copy_buffer_to_buffer(raw, 0, &self.view.post.accumulation, 0, raw.size());
@@ -3259,7 +3485,7 @@ impl FrameSlot {
                     // A deferred resolve delivers the composited colour as well as nominal controls.
                     // Its display dispatch is colour-only, unlike the packed control resolve.
                     let color_enabled = self.view.color_enabled;
-                    self.view.color_enabled |= self.defer_compositor && self.view.nominal_sample;
+                    self.view.color_enabled |= defer_compositor && self.view.nominal_sample;
                     let result = crate::graph::encode_view(&mut encoder, &self.view, step, r, &mut self.sample_segments);
                     self.view.color_enabled = color_enabled;
                     result?;
@@ -3292,7 +3518,7 @@ impl FrameSlot {
             self.sample_spans.push(spans);
             return Ok(encoder);
         }
-        let finish_display = if self.defer_compositor {
+        let finish_display = if defer_compositor {
             self.view.nominal_sample
         } else {
             self.view.color_enabled
@@ -4192,12 +4418,13 @@ impl FrameSlot {
         let readback = if self.read_pixels {
             Some(std::sync::Arc::new(ReadbackLease {
                 neutral_motion: self.propagation_motion,
+                shutter_vector_zero: self.exposure_shutter.as_ref().is_some_and(|blur| blur.shutter > 0.),
                 buffer: self.ring.readback.clone(),
                 pixel_count: self.view.width as usize * self.view.height as usize,
                 outputs: self.view.readback_outputs,
                 has_catchers: self.view.has_catchers,
                 aovs: self.view.aovs.clone(),
-                aov_base: if self.view.float_output {constants::FLOAT_OUTPUT_PLANES as usize} else {constants::PACKED_OUTPUT_PLANES as usize},
+                aov_base: if self.view.float_output {self.view.post.planes.aov_base as usize} else {constants::PACKED_OUTPUT_PLANES as usize},
                 noisy_base: self.view.post.planes.noisy_base.map(|b| b as usize),
                 light_groups: self.view.light_groups.clone(),
                 light_group_base: self.view.post.planes.light_group_base.map(|b| b as usize),
@@ -4207,6 +4434,14 @@ impl FrameSlot {
                 lighting_base: self.view.post.planes.lighting_base.map(|b| b as usize),
                 variance_base: self.view.post.planes.variance_base.map(|b| b as usize),
                 denoise_guides_base: self.view.post.planes.denoise_guides_base.map(|b| b as usize),
+                lobe_colors_base: self.view.post.planes.lobe_colors_base.map(|b| b as usize),
+                material_index_base: self.view.post.planes.material_index_base.map(|b| b as usize),
+                sample_count_base: self.view.post.planes.sample_count_base.map(|b| b as usize),
+                mist_base: self.view.post.planes.mist_base.map(|b| b as usize),
+                ao_base: self.view.post.planes.ao_base.map(|b| b as usize),
+                uv_base: self.view.post.planes.uv_base.map(|b| b as usize),
+                world_normal_base: self.view.post.planes.world_normal_base.map(|b| b as usize),
+                position_base: self.view.post.planes.position_base.map(|b| b as usize),
                 extra_guides_base: self.view.post.planes.extra_guides_base.map(|b| b as usize),
                 display_base: self.view.post.display_base.map(|b| b as usize),
             }))
@@ -5804,12 +6039,12 @@ mod path_chunk_plane_tests {
     #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
     fn zero_refill_dense_queue_matches_refill_wavefront() -> Result<()> {
-        let render = |max_rays: u32| -> Result<(Vec<[f32; 4]>, crate::graph::TestPathLaunches)> {
+        let render = |max_rays: u32, medium: bool| -> Result<(Vec<[f32; 4]>, crate::graph::TestPathLaunches)> {
             let mut r = crate::test_renderer()?;
             // Fixed samples: adaptive admission does not use the dense camera queue.
             r.reference_transport_bounces = Some(8);
             r.test_path_launches = Some(std::sync::Mutex::new(crate::graph::TestPathLaunches { max_rays, ..Default::default() }));
-            let scene = vork_scene::v2::from_test_value(serde_json::json!({
+            let mut input = serde_json::json!({
                 "version":2,
                 "render":{"resolution":[64,64],"background":[0.3,0.4,0.5],
                     "settings":{"integrator":"path","samples":16,"denoiser":null}},
@@ -5817,15 +6052,21 @@ mod path_chunk_plane_tests {
                 "geometry":{"triangle":{"attributes":{"POSITION":"p"}}},
                 "nodes":[{"type":"camera"},{"type":"mesh","geometry":"triangle"},
                     {"type":"light","shape":"environment","color":[0.3,0.4,0.5],"energy":1}]
-            }))?;
+            });
+            if medium {
+                input["materials"] = serde_json::json!({"fog":{"program":"std/height_fog",
+                    "inputs":{"density":0.1,"color":[0.4,0.3,0.2]}}});
+                input["nodes"][2]["medium"] = serde_json::json!("fog");
+            }
+            let scene = vork_scene::v2::from_test_value(input)?;
             let mut installed = r.install(scene, Path::new("."))?;
             let mut slot = installed.create_frame_slot(&r, ReadbackPrecision::Float)?;
             let result = installed.render_frame(&r, &mut slot, 0.)?;
             let launches = r.test_path_launches.take().unwrap().into_inner().unwrap();
             Ok((result.linear_rgba.context("missing linear image")?, launches))
         };
-        let (whole, open) = render(u32::MAX)?;
-        let (split, capped) = render(4096)?;
+        let (whole, open) = render(u32::MAX, false)?;
+        let (split, capped) = render(4096, false)?;
         eprintln!("zero-refill launches {:?} published {:?}, refill launches {:?} published {:?}", open.rays, open.published, capped.rays, capped.published);
         assert!(!open.refilled && open.dense_camera, "unbounded 64x64x16 must take zero-refill dense camera queue");
         assert!(capped.refilled && !capped.dense_camera, "4096-slot cap must take streaming refill mode");
@@ -5833,6 +6074,12 @@ mod path_chunk_plane_tests {
         assert_eq!(capped.published, capped.rays, "refill launch must publish exact initial slot capacity");
         assert_eq!(open.rays, [64 * 64 * 16]);
         assert_eq!(capped.rays, [4096]);
+        crate::test_linear::assert_linear_eq(&split, &whole);
+        // Cut through a scanline and a sample plane. The refill order changes
+        // but each path must retain its original pixel and sample identity.
+        let (whole, open) = render(u32::MAX, true)?;
+        let (split, capped) = render(4093, true)?;
+        assert!(!open.refilled && capped.refilled);
         crate::test_linear::assert_linear_eq(&split, &whole);
         Ok(())
     }
@@ -5894,6 +6141,83 @@ mod path_chunk_plane_tests {
         ensure!(glass.first() == Some(&leaf), "glass admission shrank the cold leaf from {leaf} to {:?}", glass.first());
         let ceiling = SAMPLES as usize * (RESOLUTION * RESOLUTION).div_ceil(leaf) as usize;
         ensure!(glass.len() <= ceiling, "{} glass launches for {SAMPLES} samples of {leaf}-ray leaves", glass.len());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn filtered_beauty_and_centre_position_at_an_emissive_edge() -> Result<()> {
+        let renderer = crate::test_renderer()?;
+        let mut scene = vork_scene::Scene::from_json(include_bytes!("../tests/fixtures/filtered-edge.json"))?;
+        let overrides = serde_json::from_value(serde_json::json!({
+            "samples": 1, "seed": 19, "denoise": false
+        }))?;
+        scene.apply_settings(vork_scene::v2::Profile::load("std/path")?.resolve(&overrides)?)?;
+        let beauty = ReadbackOutputs {
+            float: FloatOutputs { color: true, ..FloatOutputs::NONE }, ..Default::default()
+        };
+        let with_position = ReadbackOutputs {
+            path_passes: crate::PathPassOutputs { position: true, ..crate::PathPassOutputs::NONE },
+            ..beauty
+        };
+        let mut installed = renderer.install_with_options(scene, Path::new("."), InstallOptions {
+            readback: with_position, ..Default::default()
+        })?;
+        let mut slot = installed.create_frame_slot(&renderer, ReadbackPrecision::Float)?;
+        let pixels = installed.render_frame_readback(&renderer, &mut slot, 0., beauty)?.unpack()?
+            .linear_rgba.context("missing beauty")?;
+        let output = installed.render_frame_readback(&renderer, &mut slot, 0., with_position)?.unpack()?;
+        crate::test_linear::assert_linear_eq(&pixels, output.linear_rgba.as_ref().context("missing beauty with Position")?);
+        let positions = output.position.context("missing Position")?;
+        let mut illuminated = 0;
+        for row in 4..60 {
+            let edge = row * 64 + 32;
+            illuminated += usize::from(pixels[edge][0] > 0.5);
+            assert_eq!(positions[edge], [0.; 3]);
+            assert!((positions[edge + 1][0] - 0.1875).abs() < 1e-5);
+        }
+        assert!(illuminated > 0 && illuminated < 56, "the filter footprint crosses the edge");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn position_stops_at_subsurface_entry() -> Result<()> {
+        let renderer = crate::test_renderer()?;
+        let scene = crate::test_scene(serde_json::json!({
+            "version": 2,
+            "render": {"resolution": [8,8], "background": "environment", "settings": {
+                "integrator": "path", "samples": 1, "denoiser": null, "subsurface_method": "random_walk"
+            }},
+            "materials": {"wax": {"inputs": {
+                "base_color": [1,1,1], "subsurface_weight": 1, "subsurface_color": [1,1,1],
+                "subsurface_radius": 0.5, "specular_weight": 0, "specular_ior": 1
+            }}},
+            "nodes": [
+                {"name": "cam", "type": "camera", "translation": [0,0,5], "material": {
+                    "program": "std/camera", "inputs": {"projection": "ortho", "ortho_scale": 0.1}
+                }},
+                {"type": "mesh", "name": "slab", "geometry": {"std": "box", "size": [2,2,0.25]}, "materials": ["wax"]},
+                {"type": "light", "name": "world", "shape": "environment", "color": [1,1,1]}
+            ]
+        }), Path::new("."))?;
+        let beauty = ReadbackOutputs {
+            float: FloatOutputs { color: true, ..FloatOutputs::NONE }, ..Default::default()
+        };
+        let with_position = ReadbackOutputs {
+            path_passes: crate::PathPassOutputs { position: true, ..crate::PathPassOutputs::NONE }, ..beauty
+        };
+        let mut installed = renderer.install_with_options(scene, Path::new("."), InstallOptions {
+            readback: with_position, ..Default::default()
+        })?;
+        let mut slot = installed.create_frame_slot(&renderer, ReadbackPrecision::Float)?;
+        let first = installed.render_frame_readback(&renderer, &mut slot, 0., beauty)?.unpack()?;
+        let second = installed.render_frame_readback(&renderer, &mut slot, 0., with_position)?.unpack()?;
+        assert!(first.timing.subsurface_walks > 0);
+        assert_eq!(first.timing.subsurface_walks, second.timing.subsurface_walks);
+        for point in second.position.context("missing slab Position")? {
+            assert!((point[2] - 0.125).abs() < 1e-5);
+        }
         Ok(())
     }
 
@@ -6094,8 +6418,7 @@ mod path_chunk_plane_tests {
                 }
 
                 // Keep the emitted paths fixed and halve only the resident film.
-                // Compare raw maps within a run. Across launches, atomic insertion
-                // order can differ, so compare bucket membership by slot.
+                // Check descending links in each map and compare membership and flux by slot.
                 r.device_memory = 512 << 20;
                 for deferred in [false, true] {
                     let mut reference = None;
@@ -6136,14 +6459,19 @@ mod path_chunk_plane_tests {
                         let base = records - 2 * PHOTON_BUCKETS as usize;
                         let mut deposits = std::collections::BTreeMap::new();
                         let mut collision = false;
+                        // Zero and deposit tags 1..=PHOTON_BUCKETS terminate a chain.
+                        let link_base = PHOTON_BUCKETS + 1;
                         for bucket in 0..PHOTON_BUCKETS as usize {
                             let mut link = initial[base + bucket];
-                            while link != 0 {
-                                let at = records + (link - 1) as usize * PHOTON_RECORD_WORDS as usize;
+                            let mut upper = observed.emitted[0];
+                            while let Some(slot) = link.checked_sub(link_base) {
+                                assert!(slot < upper, "bucket {bucket}: expected slot below {upper}, got {slot}");
+                                upper = slot;
+                                let at = records + slot as usize * PHOTON_RECORD_WORDS as usize;
                                 let flux = at + PHOTON_FLUX as usize;
-                                assert!(deposits.insert(link, (bucket, initial[flux..flux+3].to_vec())).is_none());
+                                assert!(deposits.insert(slot, (bucket, initial[flux..flux+3].to_vec())).is_none());
                                 link = initial[at + PHOTON_NEXT as usize];
-                                collision |= link != 0;
+                                collision |= link >= link_base;
                             }
                         }
                         assert!(collision, "need multiple surviving deposits in one bucket");

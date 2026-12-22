@@ -159,7 +159,7 @@ import vork_constants;
     let i=id.x;
     if(i>=8u) {
         LightValues spot={};spot.position=float4(0.,0.,1.,2.);spot.direction=float4(0.,0.,-1.,cos(REG_PI/6.));spot.radiance.w=cos(REG_PI/18.);
-        result[i]=float4(emitter_window(spot,float3(0.),normalize(float3(i==9u ? 0. : 1.,0.,1.))),0.,0.,0.);return;
+        result[i]=float4(emitter_window(spot,float3(0.),normalize(float3(i==9u ? 0. : 1.,0.,1.)),1.),0.,0.,0.);return;
     }
     var polar=20.01;var azimuth=90.;
     if(i==1u) {polar=20.005;azimuth=45.;}

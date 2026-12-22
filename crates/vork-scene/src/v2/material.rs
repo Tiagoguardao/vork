@@ -75,6 +75,16 @@ impl Image {
                 .is_some_and(|e| ["hdr", "exr", "ies"].iter().any(|float| e.eq_ignore_ascii_case(float))),
         }
     }
+    /// Native scalar data bindings require linear channels. The sRGB
+    /// transfer applies to RGB only, so alpha remains available.
+    pub fn supports_data_read(&self, channel: Option<&Channel>) -> bool {
+        match self.color_space {
+            None => !self.is_srgb() || matches!(channel, Some(Channel::A)),
+            Some(ColorSpace::Srgb) => matches!(channel, Some(Channel::A)),
+            Some(ColorSpace::NonColor | ColorSpace::LinearRec709) => true,
+            _ => false,
+        }
+    }
     pub fn sampler(&self) -> Sampler {
         Sampler {
             wrap_s: self.wrap_s.unwrap_or_default(),
@@ -357,18 +367,21 @@ impl Program {
 fn openpbr() -> String {
     "std/openpbr".into()
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("x-help-extra" = "material (glTF import): mapped to OpenPBR; coat_ior 1.5; occlusion affects indirect only"))]
-/// A program instance. Its surface entry shades the assigned geometry.
+/// A program instance or a local surface graph.
 pub struct Material {
-    #[serde(default = "openpbr")]
+    #[serde(default = "openpbr", skip_serializing_if = "String::is_empty")]
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "material.program", "x-help" = "program-name|inline program|<library>/<module>; std/openpbr, std/hair (curves only), or custom", "x-help-extra" = "program.surface emission: authoritative radiance for hits and light samples; lit output is authored shading\nprogram.surface: Closure|Blend|Hair surface(ShadingContext,Inputs); Hair needs curves"))]
     #[schemars(with = "NameOr<Program>")]
     pub program: String,
-    #[serde(default)]
-    #[schemars(extend("x-source" = "OpenPBR Surface 1.1.1 defaults (spec table)", "x-help-path" = "material.inputs", "x-help" = "{name: number|vector|bool|enum-token|{image}|{buffer}|{attribute}|{grid}|{aov}|{coverage}|{step}|{channel}|{geometry}}", "x-help-extra" = "material.inputs (transmission): transmission_depth 0 = sqrt(tint) per solid interface; thin sheets = full tint; positive-depth solids = Beer absorption\nmaterial.inputs (animation): numeric scalar/vector/colour inputs on surface/environment/compute/compositor/display programs use ordinary tracks; geometry_thin_walled is structural; an omitted animated program input has a zero blend baseline (author inputs for another baseline)\nmaterial.inputs (coat): coat_color tints the base and emission; coat_darkening reduces reflected base light\nmaterial.inputs (approximations): base_diffuse_roughness uses Lambert diffuse; std/path evaluates transmission scatter on static closed solids with positive transmission depth; raster approximates scattering with Beer-only transmission\nmaterial.inputs.subsurface: thick: radius × radius_scale; thin: diffuse reflection/transmission split by scatter_anisotropy"))]
+    #[serde(default, skip_serializing_if = "Table::is_empty")]
+    #[schemars(extend("default" = {}, "x-source" = "OpenPBR Surface 1.1.1 defaults (spec table)", "x-help-path" = "material.inputs", "x-help" = "{name: number|vector|bool|enum-token|{image}|{buffer}|{attribute}|{grid}|{aov}|{coverage}|{step}|{channel}|{geometry}}", "x-help-extra" = "material.inputs (transmission): transmission_depth 0 = sqrt(tint) per solid interface; thin sheets = full tint; positive-depth solids = Beer absorption\nmaterial.inputs (animation): numeric scalar/vector/colour inputs on surface/environment/compute/compositor/display programs use ordinary tracks; geometry_thin_walled is structural; an omitted animated program input has a zero blend baseline (author inputs for another baseline)\nmaterial.inputs (coat): coat_color tints the base and emission; coat_darkening reduces reflected base light\nmaterial.inputs (approximations): base_diffuse_roughness uses Lambert diffuse; std/path evaluates transmission scatter on static closed solids with positive transmission depth; raster approximates scattering with Beer-only transmission\nmaterial.inputs.subsurface: thick: radius × radius_scale; thin: diffuse reflection/transmission split by scatter_anisotropy"))]
     pub inputs: Table<Input>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "material_graph::Graph", extend("x-source" = "vork", "x-help-path" = "material.graph", "x-help" = "{nodes,surface}; excludes program and inputs"))]
+    pub graph: Option<material_graph::Graph>,
     #[serde(default = "material_double_sided")]
     #[schemars(extend("x-source" = "Blender renders both sides; imported glTF retains doubleSided", "x-help-path" = "material.double_sided", "x-help" = "bool; false culls back faces"))]
     pub double_sided: bool,
@@ -389,7 +402,56 @@ pub struct Material {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-source" = "Blender Object/World lightgroup", "x-help-path" = "material.lightgroup", "x-help" = "string|null; [A-Za-z_][A-Za-z0-9_]* (not ungrouped); emitting surface/hair/medium materials; omit for lightgroup:ungrouped"))]
     pub lightgroup: Option<String>,
+    /// Discrete compositing index. Equal authored indices select materials together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 65535), extend("x-source" = "Blender Material.pass_index", "x-help-path" = "material.pass_index", "x-help" = "1..65535|null; material index, assigned in canonical address order when omitted"))]
+    pub pass_index: Option<u16>,
 }
+// Preserve field presence until the choice has been checked. In particular,
+// an explicit std/openpbr and an explicit empty inputs table both select a program.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthoredMaterial {
+    #[serde(default, deserialize_with = "super::output::optional_present")]
+    graph: Option<material_graph::Graph>,
+    #[serde(default, deserialize_with = "super::output::optional_present")]
+    program: Option<String>,
+    #[serde(default, deserialize_with = "super::output::optional_present")]
+    inputs: Option<Table<Input>>,
+    #[serde(default = "material_double_sided")]
+    double_sided: bool,
+    #[serde(default)]
+    priority: i32,
+    extinction_majorant: Option<f32>,
+    opacity: Option<Opacity>,
+    lightgroup: Option<String>,
+    pass_index: Option<u16>,
+}
+
+impl TryFrom<AuthoredMaterial> for Material {
+    type Error = &'static str;
+
+    fn try_from(m: AuthoredMaterial) -> std::result::Result<Self, Self::Error> {
+        let program = match (&m.graph, m.program) {
+            (Some(_), None) if m.inputs.is_none() => String::new(),
+            (Some(_), _) => return Err("graph cannot be combined with program or inputs"),
+            (None, Some(name)) if name.is_empty() => return Err("program name cannot be empty"),
+            (None, name) => name.unwrap_or_else(openpbr),
+        };
+        Ok(Self {
+            graph: m.graph,
+            program,
+            inputs: m.inputs.unwrap_or_default(),
+            double_sided: m.double_sided,
+            priority: m.priority,
+            extinction_majorant: m.extinction_majorant,
+            opacity: m.opacity,
+            lightgroup: m.lightgroup,
+            pass_index: m.pass_index,
+        })
+    }
+}
+
 /// The implementation selected by a material binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MaterialImplementation<'a> {
@@ -398,6 +460,18 @@ pub enum MaterialImplementation<'a> {
 }
 
 impl Material {
+    pub fn image_names(&self) -> impl Iterator<Item = &String> {
+        let images = self.inputs.values().filter_map(|input| match input {
+            Input::Texture(binding) => Some(&binding.image),
+            _ => None,
+        });
+        images.chain(self.graph.iter().flat_map(material_graph::Graph::dependencies)
+            .filter_map(|op| match op.ports.get("image") {
+                Some(material_graph::Port::Literal(Input::Token(name))) if op.op == "image" => Some(name),
+                _ => None,
+            }))
+    }
+
     pub fn buffer_inputs(&self) -> impl Iterator<Item = (&String, &String)> {
         self.inputs.iter().filter_map(|(name, input)| match input {
             Input::Buffer(binding) => Some((name, &binding.buffer)),
@@ -753,3 +827,9 @@ mod image_tokens {
 }
 
 fn material_double_sided() -> bool { true }
+
+impl<'de> Deserialize<'de> for Material {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        AuthoredMaterial::deserialize(de)?.try_into().map_err(serde::de::Error::custom)
+    }
+}

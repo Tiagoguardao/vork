@@ -5,8 +5,15 @@ import vork_visibility;
 import emitter_geometry;
 public struct RasterControls { public float4 depth; public uint4 ids; public float4 normals; public float4 ambient; public float4 motion; };
 
-public void resolve_emitter_controls(inout RasterControls controls,uint2 pixel,uint2 size,Frame f,
+public void resolve_visible_controls(inout RasterControls controls,uint2 pixel,uint2 size,Frame f,
     StructuredBuffer<Light> lights,StructuredBuffer<uint> words) {
+    // Both resolves carry two exact 16-bit indices through the R32Uint ID target.
+    // The selected draw (y) distinguishes material ranges sharing an object ID.
+    // An emitter in front clears both indices below.
+    if(f.preview_film.w>0. && controls.depth.x<1.) {
+        let table=words[asuint(f.preview_film.z)];
+        controls.ids.x=(controls.ids.x & REG_INDIRECT_ID_MASK) | (words[table+controls.ids.y]<<16u);
+    }
     if(f.shadow_links.w==0u) return;
     let ndc=(float2(pixel)+.5)/float2(size)*float2(2.,-2.)+float2(-1.,1.);
     float3 origin,direction;

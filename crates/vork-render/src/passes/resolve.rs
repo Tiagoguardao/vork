@@ -83,7 +83,22 @@ impl Resources {
         let pixels = buffer("packed PNG pixels", invalid_bitmap.end,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
         // Offline preparation compiled the portable stages during install. Only a draw records transport.
-        if !r.noop() && graph.runs(crate::graph::Pass::Path) {passes::path::record(s,r,uniform,lights,analytic_light_tree,cluster_config,cluster_lights,objects,rays,path_material,resolved,&targets.aov_values,targets,&targets.catcher,&pixels,plane_layout,(invalid_bitmap.start / 4) as u32,recorder,view_desc,dependencies)?;}
+        if !r.noop() && graph.runs(crate::graph::Pass::Path) {
+            let record = |recorder: &mut crate::graph::Recorder, outputs, position_only| {
+                passes::path::record(s, r, uniform, lights, analytic_light_tree, cluster_config,
+                    cluster_lights, objects, rays, path_material, resolved, &targets.aov_values,
+                    targets, &targets.catcher, &pixels, plane_layout, (invalid_bitmap.start / 4) as u32,
+                    recorder, view_desc, outputs, position_only)
+            };
+            // Reserve the beauty stream's pooled buffers before recording the smaller
+            // Position stream. Execute Position first, before beauty owns its film rows.
+            record(recorder, crate::compositor::Dependencies { position: false, ..dependencies }, false)?;
+            if dependencies.position && !capture && plane_layout.position_base.is_some() {
+                let mut position = crate::graph::Recorder::default();
+                record(&mut position, crate::compositor::Dependencies { position: true, ..Default::default() }, true)?;
+                recorder.prepend_steps(position);
+            }
+        }
         let accumulation = buffer(
             "linear sample accumulation",
             if needs_source && (exposure_samples > 1 || !compositor.is_empty() || s.has_catchers || denoiser.is_some() || reconstruct) {

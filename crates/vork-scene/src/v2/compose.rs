@@ -70,8 +70,8 @@ impl Scene {
     /// that key it, and loses its children and the tracks that key them. A document that has no part, and no
     /// material reading an image it does not hold, is that document already and is lent, not copied.
     pub fn without_compositions(&self) -> Result<std::borrow::Cow<'_, Scene>> {
-        let reads_held_images = |material: &Material| material.inputs.values()
-            .all(|input| !matches!(input, Input::Texture(binding) if !self.images.contains_key(&binding.image)));
+        let reads_held_images = |material: &Material| material.image_names()
+            .all(|name| self.images.contains_key(name));
         if self.composition_parts().is_empty() && self.materials.values().all(reads_held_images) {
             return Ok(std::borrow::Cow::Borrowed(self));
         }
@@ -109,7 +109,7 @@ impl Scene {
         out.images.retain(|_, image| image.render.as_ref().and_then(|r| r.root.as_ref()).is_none_or(|root| !inside.contains(root)));
         let fields = out.fields_mut();
         let images = &fields.images;
-        fields.materials.retain(|_, material| material.inputs.values().all(|input| !matches!(input, Input::Texture(binding) if !images.contains_key(&binding.image))));
+        fields.materials.retain(|_, material| material.image_names().all(|name| images.contains_key(name)));
         Ok(std::borrow::Cow::Owned(out))
     }
 
@@ -130,7 +130,7 @@ impl Scene {
         part.images.retain(|_, image| image.render.as_ref().and_then(|r| r.root.as_ref()).is_none_or(|root| inside.contains(root)));
         let fields = part.fields_mut();
         let images = &fields.images;
-        fields.materials.retain(|_, material| material.inputs.values().all(|input| !matches!(input, Input::Texture(binding) if !images.contains_key(&binding.image))));
+        fields.materials.retain(|_, material| material.image_names().all(|name| images.contains_key(name)));
         part.render = Render {
             resolution, fps: self.render.fps, duration: self.render.duration.clone(),
             camera: composition.camera.clone(), background: composition.background.clone().unwrap_or(Background::Mode(BackgroundMode::Transparent)), settings: self.render.settings.clone(), ..Render::default()
@@ -716,7 +716,9 @@ mod tests {
             "animation":[{"tracks":[{"path":["render","motion_blur","shutter"],"keys":[[0,0.75],[1,0.25]]}]}],
             "images":{"outer":{"render":{"root":"panel","resolution":[64,32]}},
                       "inner":{"render":{"root":"inner_panel","resolution":[64,32]}}},
-            "materials":{"inner_material":{"inputs":{"emission_color":{"image":"inner"}}}},
+            "materials":{"inner_material":{"inputs":{"emission_color":{"image":"inner"}}},
+                "paint":{"graph":{"nodes":{"texture":{"op":"image","image":"inner"}},
+                    "surface":{"op":"open_pbr_surface","base_color":{"node":"texture"}}}}},
             "nodes":[{"type":"camera","name":"camera"},
                 {"name":"panel","composition":{"space":"2d"},"children":[
                     {"name":"world","composition":{"space":"3d"},"children":[
@@ -729,11 +731,14 @@ mod tests {
         let outer = world.without_compositions().unwrap();
         assert!(!outer.images.contains_key("inner"));
         assert!(!outer.materials.contains_key("inner_material"));
+        assert!(!outer.materials.contains_key("paint"));
         let canvas = world.composition_scene("panel", [64,32]).unwrap();
         let inner = canvas.world_part("world", [64,32]).unwrap();
         assert_eq!(inner.canvas_pictures(), vec![("inner", "inner_panel")]);
+        assert!(inner.materials.contains_key("paint"));
         let panel = inner.composition_scene("inner_panel", [64, 32]).unwrap();
         let deep = panel.world_part("another_world", [64, 32]).unwrap();
+        assert!(!deep.materials.contains_key("paint"));
         assert_eq!(deep.render.motion_blur, world.render.motion_blur);
         assert_eq!(deep.render.aovs, world.render.aovs);
         assert!(keys_shutter(&deep.animation[0].tracks.as_ref().unwrap()[0]));

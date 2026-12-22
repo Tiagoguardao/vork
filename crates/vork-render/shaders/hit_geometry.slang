@@ -421,7 +421,13 @@ public float3 finite_barycentrics(float2 uv) {
 }
 // stream.slang varying() at barycentrics `b`: the same object transforms.
 public float3 finite_triangle_world(float3 p0, float3 p1, float3 p2, float3 b, float4x4 model) {
+    // Inlining the material can change which barycentric product the driver
+    // contracts with the first add. Keep the call payload invariant.
+#ifdef VORK_PRECISE_HIT_POSITION
+    precise float3 raw_p=p0*b.x+p1*b.y+p2*b.z;
+#else
     let raw_p=p0*b.x+p1*b.y+p2*b.z;
+#endif
     let p=select(isfinite(raw_p),raw_p,p0);
     let world=mul(float4(p,1.),model).xyz;
     return select(isfinite(world),world,select(world>0.,float3(REG_FP32_MAX),select(world<0.,float3(-REG_FP32_MAX),float3(0.))));

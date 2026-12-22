@@ -1525,7 +1525,10 @@ fn alpha_table(
     // Hit records, one per draw: aliases of a deformation share its leader's pose.
     let mut records = std::collections::HashMap::new();
     for (slot, &(draw, _)) in instances.iter().enumerate() {
+        // Even scalar shadow coverage needs connectivity at triangle edges.
+        // Only proven opaque blockers can terminate without looking it up.
         if !hits && draws[draw].curves.is_none()
+            && !draw_no_duplicate(&draws[draw], &materials[draws[draw].material])
             && words[slot_words * slot] != vork_slang::registry::RAY_EVALUATED_ALPHA {
             continue;
         }
@@ -2129,13 +2132,15 @@ impl Rays {
         let (alpha, emitters, boundaries, subsurface, occupancy_solids, film_filter, object_boundaries, implicit, hit_record_words) = alpha_table(r, draws, materials, &ray_instances, hits, full_coverage, motion_history, &point_rows, &points, film_radius, &mut hit_buffers, &topology, &crate::emitters::implicit_sources(draws,&ray_instances,materials), boundary_ids, subsurface_ids, subsurface_bounds, &walk_slots, solids, &shadow_solids, solid_owners, shadow_bounds.as_mut())?;
         let instance_options=ray_instances.iter().map(|&(draw,object)| {
             let material=&materials[draws[draw].material];
-            let solid_exit=boundary_ids.get(object as usize).is_some_and(|&id| id!=NO_ALPHA)
+            let boundary=boundary_ids.get(object as usize).is_some_and(|&id| id!=NO_ALPHA);
+            let solid_exit=boundary
                 || (!boundary_ids.is_empty() && material.preserve_solid_backfaces
                     && solid_owners.get(object as usize).is_some_and(|&id| id!=NO_ALPHA));
             let curve_acceptance = r.adapter_info.backend == wgpu::Backend::Metal
                 && draws[draw].curves.is_some()
                 && (!material.opaque_blocker || material.medium_boundary);
             crate::gpu_tlas::InstanceOptions {
+                path_boundary: path && boundary,
                 disable_culling: material.double_sided || solid_exit,
                 force_non_opaque: curve_acceptance
                     || (solid_exit && !material.double_sided)

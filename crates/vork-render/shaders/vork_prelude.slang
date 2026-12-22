@@ -52,7 +52,14 @@ bool camera_cluster_base(float3 position, Frame f, ClusterConfig config, out uin
     base=cluster_base(pixel,depth,f,config);
     return true;
 }
-struct Light { uint shadow_offsets[REG_LIGHT_SHADOW_OFFSET_WORDS]; float4 position; float4 direction; float4 radiance; float4 params; float4 emitter_u; float4 emitter_v; float4 emission; float4 projection; };
+struct Light { uint shadow_offsets[REG_LIGHT_SHADOW_OFFSET_WORDS]; float4 position; float4 direction; float4 radiance; float4 params; float4 emitter_u; float4 emitter_v; float4 emission; float4 falloff; float4 projection; };
+#ifdef VORK_FACE_IMAGES
+float lamp_profile_guide(Light light,float weight) {
+    let peak=asfloat(light.shadow_offsets[REG_LIGHT_PROFILE_GUIDE_WORD]);
+    return peak>0. ? min(weight*peak,REG_FP32_MAX) : weight;
+}
+
+#endif
 
 uint2 vork_dimensions(Texture2D<float4> t) { uint w,h;t.GetDimensions(w,h);return uint2(w,h); }
 // Keep the receiver's diffuse World link alongside its object through GI reconstruction.
@@ -63,7 +70,7 @@ bool diffuse_world_received(Frame f,uint groups) {
     return (f.environment_links.x&REG_RAY_DIFFUSE)!=0u && light_receives(f.environment_links.x,f.environment_links.y,groups);
 }
 struct AoSurface { int2 pixel; uint key; float depth; float3 position; float3 normal; float view_depth; };
-struct LightValues { float4 position; float4 direction; float4 radiance; float4 params; float4 emitter_u; float4 emitter_v; float4 emission; float4 projection; };
+struct LightValues { float4 position; float4 direction; float4 radiance; float4 params; float4 emitter_u; float4 emitter_v; float4 emission; float4 falloff; float4 projection; };
 __exported import vork_object;
 float4x4 object_normal_matrix(Object object) {
     let m=transpose(float4x4(object.model[0],object.model[1],object.model[2],float4(0.,0.,0.,1.))); let a=m[0].xyz; let b=m[1].xyz; let c=m[2].xyz;
@@ -163,7 +170,7 @@ LightValues specialized_light<V:IVariant>(Light record) {
     if (V.light_types==8u) {position.w=3.;}
     return LightValues(position,record.direction,record.radiance,
         record.params,record.emitter_u,record.emitter_v,record.emission,
-        record.projection);
+        record.falloff,record.projection);
 }
 // Analytic sources a variant can reach. Install gives a key no light kind only
 // when its scene has no analytic light, so light_types 0 folds every per-light

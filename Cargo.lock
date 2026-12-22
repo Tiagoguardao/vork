@@ -3537,7 +3537,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vork-audio"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "hound",
@@ -3548,7 +3548,7 @@ dependencies = [
 
 [[package]]
 name = "vork-cli"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3576,7 +3576,7 @@ dependencies = [
 
 [[package]]
 name = "vork-encode"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "ash",
@@ -3594,7 +3594,7 @@ dependencies = [
 
 [[package]]
 name = "vork-gpu-wait"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "wgpu",
@@ -3602,7 +3602,7 @@ dependencies = [
 
 [[package]]
 name = "vork-inputs"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "blake3",
  "libc",
@@ -3613,7 +3613,7 @@ dependencies = [
 
 [[package]]
 name = "vork-json"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -3622,7 +3622,7 @@ dependencies = [
 
 [[package]]
 name = "vork-limits"
-version = "0.9.4"
+version = "0.9.5"
 
 [[package]]
 name = "vork-manifold"
@@ -3636,7 +3636,7 @@ dependencies = [
 
 [[package]]
 name = "vork-media"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "cc",
@@ -3651,7 +3651,7 @@ dependencies = [
 
 [[package]]
 name = "vork-mesh"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "glam",
@@ -3664,7 +3664,7 @@ dependencies = [
 
 [[package]]
 name = "vork-render"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "ash",
@@ -3695,6 +3695,8 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "objc2",
+ "objc2-core-foundation",
+ "objc2-io-kit",
  "objc2-metal",
  "pkg-config",
  "png",
@@ -3734,7 +3736,7 @@ dependencies = [
 
 [[package]]
 name = "vork-scene"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "cssparser",
@@ -3752,7 +3754,7 @@ dependencies = [
 
 [[package]]
 name = "vork-slang"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3771,7 +3773,7 @@ dependencies = [
 
 [[package]]
 name = "vork-splat"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3780,7 +3782,7 @@ dependencies = [
 
 [[package]]
 name = "vork-std"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3815,7 +3817,7 @@ dependencies = [
 
 [[package]]
 name = "vork-take"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "serde",
@@ -3826,7 +3828,7 @@ dependencies = [
 
 [[package]]
 name = "vork-time"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "num-bigint",
@@ -3840,7 +3842,7 @@ dependencies = [
 
 [[package]]
 name = "vork-usd"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "glam",

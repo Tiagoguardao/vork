@@ -42,7 +42,6 @@ pub struct View {
     pub(crate) internal: [u32; 2],
     pub(crate) gi_ready: bool,
     pub(crate) reflections_ready: bool,
-    pub(crate) geometry_pending: usize,
     pub(crate) lighting: ViewLighting,
 }
 /// Values and upload handles for one ring entry over its immutable recorded work.
@@ -129,11 +128,14 @@ impl ViewState {
     pub(crate) fn direct_accumulate_batch(&self) -> Option<usize> {
         self.steps.iter().find_map(crate::graph::Step::direct_accumulate_batch)
     }
-    pub(crate) fn refresh_variants(&mut self,s:&InstalledScene,r:&Renderer)->Result<()> {
+    pub(crate) fn refresh_variants(&mut self,s:&InstalledScene,r:&Renderer,geometry:&crate::pipelines::GeometrySnapshot)->Result<()> {
+        // A settled recording may never refresh again. Sample the stage mask
+        // after the readiness check so it includes every stage that settled it.
+        self.recorded.refresh_variants(s,r,geometry)?;
         if let Some(path) = &s.path {
             self.path_ready_mask = path.ready_stage_mask();
         }
-        self.recorded.refresh_variants(s,r)
+        Ok(())
     }
     /// Keep the installed recording borrowed independently while frame passes
     /// update ring state (ray acceleration structures, for example).
@@ -144,6 +146,7 @@ impl ViewState {
     pub(crate) fn new(
         s: &InstalledScene,
         r: &Renderer,
+        geometry: &crate::pipelines::GeometrySnapshot,
         settings: &vork_scene::v2::Render,
         precision: ReadbackPrecision,
         desc: &crate::views::ViewDesc,
@@ -187,7 +190,7 @@ impl ViewState {
             if capture {
                 (constants::FLOAT_COLOR_PLANE + 4) as u32
             } else {
-                constants::FLOAT_OUTPUT_PLANES
+                constants::FLOAT_OUTPUT_PLANES + 4 * u32::from(s.readback.path_passes.vector)
             }
         } else {
             constants::PACKED_OUTPUT_PLANES
@@ -207,14 +210,23 @@ impl ViewState {
         let has_lighting = !capture && dependencies.lighting_layers;
         let has_variance = !capture && dependencies.variance;
         let has_denoise_guides = !capture && dependencies.denoise_guides;
+        let has_lobe_colors = !capture && dependencies.lobe_colors;
+        let has_material_index = !capture && dependencies.material_index;
+        let has_sample_count = !capture && dependencies.sample_count;
+        let has_mist = !capture && dependencies.mist;
+        let has_ao = !capture && dependencies.ao;
+        let has_uv = !capture && dependencies.uv;
+        let has_world_normal = !capture && dependencies.world_normal;
+        let has_position = !capture && dependencies.position;
         let has_extra_guides = !capture && dependencies.extra_guides;
-        let has_any_path_pass = has_lighting || has_variance || has_denoise_guides || has_extra_guides;
+        let has_any_path_pass = has_lighting || has_variance || has_denoise_guides || has_world_normal || has_uv || has_ao || has_mist || has_sample_count || has_material_index || has_lobe_colors || has_position || has_extra_guides;
         // Packed colour needs one delivery plane and four float display-input
         // planes. Keep fixed control/AOV offsets only when a consumer uses them.
         let plane_layout = if !capture && !float_output && !s.main_outputs.controls()
             && !dependencies.aov_output && !s.has_catchers && light_group_count == 0 && crypto_type_count == 0 && !has_noisy && !has_any_path_pass
         {
             crate::ring::OutputPlaneLayout {
+                aov_base,
                 total: 5,
                 catcher_base: 0,
                 noisy_base: None,
@@ -227,6 +239,14 @@ impl ViewState {
                 lighting_base: None,
                 variance_base: None,
                 denoise_guides_base: None,
+                world_normal_base: None,
+                uv_base: None,
+                ao_base: None,
+                material_index_base: None,
+                sample_count_base: None,
+                mist_base: None,
+                lobe_colors_base: None,
+                position_base: None,
                 extra_guides_base: None,
                 display_base: Some(1),
             }
@@ -250,9 +270,20 @@ impl ViewState {
             let lighting_base = if has_lighting { let b = cursor; cursor += 30; Some(b) } else { None };
             let variance_base = if has_variance { let b = cursor; cursor += 3; Some(b) } else { None };
             let denoise_guides_base = if has_denoise_guides { let b = cursor; cursor += 6; Some(b) } else { None };
+            let world_normal_base = if has_world_normal { let b = cursor; cursor += 3; Some(b) } else { None };
+            let uv_base = if has_uv { let b = cursor; cursor += 3; Some(b) } else { None };
+            let lobe_colors_base = if has_lobe_colors { let b = cursor; cursor += 9; Some(b) } else { None };
+            let ao_base = if has_ao { let b = cursor; cursor += 3; Some(b) } else { None };
+            let mist_base = if has_mist { let b = cursor; cursor += 1; Some(b) } else { None };
+            // The main transport writes the material index after its surface rows.
+            // Position has its own transport and independently addressed planes.
+            let material_index_base = if has_material_index { let b = cursor; cursor += 1; Some(b) } else { None };
+            let sample_count_base = if has_sample_count { let b = cursor; cursor += 1; Some(b) } else { None };
+            let position_base = if has_position { let b = cursor; cursor += 3; Some(b) } else { None };
             let extra_guides_base = if has_extra_guides { let b = cursor; cursor += 12; Some(b) } else { None };
             let display_base = if !capture { let b = cursor; cursor += 4; Some(b) } else { None };
             crate::ring::OutputPlaneLayout {
+                aov_base,
                 total: cursor,
                 catcher_base,
                 noisy_base,
@@ -265,6 +296,14 @@ impl ViewState {
                 lighting_base,
                 variance_base,
                 denoise_guides_base,
+                world_normal_base,
+                uv_base,
+                ao_base,
+                material_index_base,
+                sample_count_base,
+                mist_base,
+                lobe_colors_base,
+                position_base,
                 extra_guides_base,
                 display_base,
             }
@@ -275,6 +314,7 @@ impl ViewState {
             has_lighting,
             has_variance,
             has_extra_guides,
+            u32::from(has_mist) + u32::from(has_world_normal) + u32::from(has_uv) + u32::from(has_ao) + 3 * u32::from(has_lobe_colors),
         );
         let output_planes = plane_layout.total;
         let output_pixels = u64::from(w) * u64::from(h);
@@ -400,6 +440,7 @@ impl ViewState {
         let fragments_bind = fragments.as_ref().and_then(|f| f.bind.clone());
         let fragments_geometry = fragments.as_ref().and_then(|f| f.geometry.clone());
         let recorder = crate::bundles::Recorder {
+            geometry,
             shadow_bind,
             graph: &view_graph,
             camera_instances: Some(&camera_cull.instances),
@@ -712,7 +753,6 @@ impl ViewState {
             internal,
             gi_ready,
             reflections_ready,
-            geometry_pending: s.pending_geometry_shaders(),
             lighting,
         };
         let recorded = std::sync::Arc::new(result);
@@ -819,7 +859,7 @@ impl View {
     pub(crate) fn variants_pending(&self) -> bool {
         self.variants.get().is_none()
     }
-    pub(crate) fn refresh_variants(&self, s: &InstalledScene, r: &Renderer) -> Result<()> {
+    pub(crate) fn refresh_variants(&self, s: &InstalledScene, r: &Renderer, geometry: &crate::pipelines::GeometrySnapshot) -> Result<()> {
         if !self.variants_pending() || !s.variants_ready() {
             return Ok(());
         }
@@ -828,6 +868,7 @@ impl View {
             return Ok(());
         };
         let recorder = crate::bundles::Recorder {
+            geometry,
             shadow_bind: &p.shadow_bind,
             graph: &self.graph,
             camera_instances: Some(&self.camera_cull.instances),

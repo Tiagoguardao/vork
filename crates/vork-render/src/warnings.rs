@@ -386,6 +386,9 @@ fn presentation(code: &str) -> Presentation {
         | "motion_blur_copies"
         | "previs_motion_blur"
         | "clay_custom_materials"
+        | "unverified_glass_cavity"
+        | "ambiguous_solid_transmission"
+        | "inverted_solid_transmission"
         | "open_solid_transmission"
         | "output_leftovers" => Presentation::LineOnly,
         "budget_camera_rays"

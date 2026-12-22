@@ -29,6 +29,17 @@ pub const PATH_PASS_CHANNELS: &[&str] = &[
     "volume_indirect",
     "emission",
     "environment",
+    "normal",
+    "position",
+    "vector",
+    "uv",
+    "ao",
+    "material_index",
+    "sample_count",
+    "mist",
+    "diffuse_color",
+    "glossy_color",
+    "transmission_color",
     "variance",
     "denoising_albedo",
     "denoising_normal",
@@ -52,7 +63,8 @@ pub fn is_valid_lightgroup_name(name: &str) -> bool {
 /// EXR layer names and prefixes reserved for built-in channels, light groups, path passes, and Cryptomatte.
 pub fn is_reserved_aov_name(name: &str) -> bool {
     OUTPUT_CHANNELS.contains(&name)
-        || PATH_PASS_CHANNELS.contains(&name)
+        // New optional passes check authored layer collisions after output selection.
+        || (PATH_PASS_CHANNELS.contains(&name) && !matches!(name, "normal" | "position" | "vector" | "uv" | "ao" | "mist" | "sample_count" | "material_index" | "diffuse_color" | "glossy_color" | "transmission_color"))
         || matches!(name, "noisy_image" | "crypto_object" | "crypto_material" | "crypto_asset")
         || name.starts_with("lightgroup_")
         || name.starts_with("CryptoObject")

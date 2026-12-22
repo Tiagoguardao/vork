@@ -89,6 +89,10 @@ pub(crate) fn material_source(scene: &v2::Scene, base: &Path, name: &str) -> Res
 }
 
 fn material_source_for(scene: &v2::Scene, base: &Path, name: &str, selected: &[(&str, &str)]) -> Result<(String, PathBuf)> {
+    // Graph bindings have no authored program. The parser excludes empty program names.
+    if name.is_empty() {
+        return Ok((vork_slang::material_graph::source(), PathBuf::from("material_graph.slang")));
+    }
     let (source, origin, bundled) = resolve_program_source(scene, base, name, "material")?;
     if bundled {
         return Ok((source, origin));
@@ -160,6 +164,7 @@ impl<'a> SurfaceSource<'a> {
     }
 
     pub(crate) fn buffer_header(&self, scene: &v2::Scene) -> Result<String> {
+        if self.program.is_empty() { return Ok(vork_slang::material_graph::BINDINGS.into()); }
         if self.buffers.is_empty() { return Ok(String::new()); }
         let mut header = String::from("static uint vork_surface_descriptors;\n");
         for (index, &(alias, buffer)) in self.buffers.iter().enumerate() {
@@ -213,6 +218,8 @@ pub(crate) struct Instance {
     #[serde(skip)]
     key: std::sync::OnceLock<String>,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graph: Option<v2::material_graph::Program>,
     pub file: Option<PathBuf>,
     pub source: Option<String>,
     pub inputs: std::collections::BTreeMap<String, serde_json::Value>,
@@ -268,7 +275,7 @@ pub(crate) fn instance(scene: &v2::Scene, name: &str) -> Result<Option<Instance>
     }
     let program = scene.programs.get(&material.program);
     ensure!(
-        program.is_some() || vork_slang::module_source(&material.program).is_some(),
+        material.graph.is_some() || program.is_some() || vork_slang::module_source(&material.program).is_some(),
         "material {name}: unknown program {}",
         material.program
     );
@@ -296,7 +303,22 @@ pub(crate) fn instance(scene: &v2::Scene, name: &str) -> Result<Option<Instance>
             sampler: image.sampler(),
         });
     }
+    let graph = material.graph.as_ref().map(|graph| graph.lower(&format!("materials.{name}.graph"), &scene.images))
+        .transpose().map_err(anyhow::Error::msg)?;
+    if let Some(graph) = &graph {
+        for (slot, resource) in graph.resources.iter().enumerate() {
+            if let v2::material_graph::Resource::Image(image_name) = resource {
+                let image = &scene.images[image_name];
+                images.push(Image {
+                    image: image_name.clone(), input: slot.to_string(),
+                    source: crate::texture_source::TextureSource::scene(image_name, image),
+                    srgb: image.is_srgb(), color_space: image.color_space, sampler: image.sampler(),
+                });
+            }
+        }
+    }
     Ok(Some(Instance {
+        graph,
         key: Default::default(),
         name: material.program.clone(),
         file: program.and_then(|p| p.file.as_ref()).map(Into::into),
@@ -339,6 +361,37 @@ impl ProgramFacts {
 
     pub(crate) fn emission_guide(self) -> f32 {
         self.emission_guide
+    }
+
+    // The fixed evaluator sees an opaque stream. Its unbound capabilities
+    // cover every graph, while lowering knows which terminals can emit or
+    // disperse. Interpreting the shader loop cannot recover those facts.
+    pub(crate) fn from_graph(graph: &v2::material_graph::Program, mut capabilities: vork_slang::ProgramCapabilities) -> Self {
+        capabilities.subsurface &= graph.subsurface;
+        capabilities.coat &= graph.coat;
+        capabilities.film &= graph.film;
+        capabilities.fuzz &= graph.fuzz;
+        capabilities.anisotropy &= graph.anisotropy;
+        capabilities.coat_anisotropy &= graph.coat_anisotropy;
+        capabilities.spatial_subsurface &= graph.subsurface;
+        capabilities.opacity &= graph.opacity;
+        capabilities.transmission &= graph.transmission;
+        capabilities.emission = graph.emission_guide > 0.;
+        capabilities.constant_emission = None;
+        Self {
+            emission_guide: graph.emission_guide,
+            transport: ProgramTransport {
+                capabilities,
+                coverage: [capabilities.opacity; 2],
+                fractional_coverage: false,
+                zero_coverage: false,
+                spectral: if graph.dispersive {
+                    vork_slang::SpectralRequirement::DispersiveInterface
+                } else {
+                    vork_slang::SpectralRequirement::Rgb
+                },
+            },
+        }
     }
 
     pub(crate) fn from_probe(probe: &vork_slang::EffectProbe, words: &[Option<u32>], unit_alpha_words: &[usize]) -> Self {
@@ -549,6 +602,7 @@ impl Programs {
         let unit_alpha_words = instance.unit_alpha_words(&program.inputs);
         let facts = match self.bound.get(instance_key(instance)).filter(|b| !b.animated) {
             Some(bound) => bound.facts,
+            None if let Some(graph) = &instance.graph => ProgramFacts::from_graph(graph, program.capabilities),
             None => ProgramFacts::from_probe(program.effect_probe_shared()?.as_ref(), &program.inputs.effect_words(&instance.inputs, &Default::default())?, &unit_alpha_words),
         };
         Ok(crate::materials::BindingSignature::Program(program, facts, unit_alpha_words))
@@ -695,6 +749,7 @@ impl Programs {
             capabilities.scattering &= bound.scattering;
             capabilities.opacity &= bound.opacity;
             capabilities.transmission &= bound.transmission;
+            if p.graph.is_some() { capabilities.subsurface &= bound.subsurface; }
             capabilities.spatial_subsurface &= bound.spatial_subsurface;
             capabilities.emission &= bound.emission;
             capabilities.constant_emission = bound.constant_emission;
@@ -719,6 +774,9 @@ impl Programs {
         base: &Path,
     ) -> Result<(u32, Vec<u32>)> {
         let &index = self.instances.get(instance_key(p)).context("surface program instance was not compiled")?;
+        if let Some(graph) = &p.graph {
+            return Ok((index as u32 + 1, graph_binding::pack(graph, image_words, scene)?));
+        }
         let mut words = pack_inputs_with_buffers(&self.compiled[index].inputs, &p.inputs, scene, base, &p.buffers, |name, value| {
                 if self.compiled[index].inputs.fields.iter().any(|f| f.name == name && f.ty == vork_slang::Type::Aov) {
                     anyhow::ensure!(value.get("resolve").is_none(), "input {name}: coverage resolve requires a compositor Image input");
@@ -1056,7 +1114,15 @@ pub(crate) fn normalize_launch_bindings(r:&Renderer, scene:&mut v2::Scene, base:
                             || (!curves && program.capabilities.hair)
                             || (implicit && program.capabilities.subsurface);
                         let c = if needs_bound_probe {
-                            let c = program.probe.capabilities(&words);
+                            // Graph operands live in the record stream, outside
+                            // the shared evaluator's reflected input layout.
+                            let c = if let Some(graph) = &material.graph {
+                                let graph = graph.lower(&format!("materials.{binding}.graph"), &scene.images)
+                                    .map_err(anyhow::Error::msg)?;
+                                ProgramFacts::from_graph(&graph, program.capabilities).transport.capabilities
+                            } else {
+                                program.probe.capabilities(&words)
+                            };
                             proof.insert(binding.clone(), c);
                             c
                         } else {
@@ -1078,6 +1144,7 @@ pub(crate) fn normalize_launch_bindings(r:&Renderer, scene:&mut v2::Scene, base:
                             let mut clay = material.clone();
                             clay.program = "std/openpbr".into();
                             clay.inputs.clear();
+                            clay.graph = None;
                             replacement = Some(clay);
                         }
                     } else if (capability.hair && !curves) || (implicit && capability.subsurface) {
@@ -1309,6 +1376,24 @@ mod fog_admission_tests {
     use super::*;
 
     #[test]
+    fn graph_surface_needs_no_fog_probe() -> Result<()> {
+        let scene = crate::test_scene(serde_json::json!({
+            "version": 2,
+            "materials": {"paint": {"graph": {
+                "nodes": {"grain":{"op":"noise3d"}},
+                "surface":{"op":"open_pbr_surface","specular_roughness":{"node":"grain"}}
+            }}},
+            "nodes": [{"type":"camera"}, {"type":"mesh","geometry":{"std":"sphere"},"materials":["paint"]}]
+        }), Path::new("."))?;
+        assert!(mesh_material_names(&scene).contains("paint"));
+        assert!(!needs_fog_admission(&scene, Path::new("."))?);
+        let stages = source_mesh_stages(&disk_cache::Store::host(), &scene, Path::new("."))?;
+        assert!(stages["paint"].surface);
+        assert!(!stages["paint"].medium);
+        Ok(())
+    }
+
+    #[test]
     fn negative_source_test_keeps_module_loading_and_preprocessing_uncertain() {
         for source in ["", "import vork;", "import \n vork ; import std.texture;",
             "Closure surface() {} // colour edit"] {
@@ -1344,16 +1429,22 @@ mod fog_admission_tests {
     }
 }
 
+// Graph nodes supply data to a fixed surface entry. They cannot declare
+// medium, displacement or AOV stages, even when the evaluator uses macros.
+fn mesh_stage_source(material: &v2::Material) -> Option<&str> {
+    match material.implementation() {
+        v2::MaterialImplementation::Source(program) if material.graph.is_none() => Some(program),
+        _ => None,
+    }
+}
+
 /// Fog's pre-device refusal needs AST facts only when a bound source can supply
 /// a medium, or an environment explicitly binds one. Ordinary surface editing
 /// must not prepare compiler inputs or open/trim the disk store during parsing.
 pub(crate) fn needs_fog_admission(scene: &v2::Scene, base: &Path) -> Result<bool> {
     let names = mesh_material_names(scene);
     let programs: std::collections::BTreeSet<_> = names.iter()
-        .filter_map(|name| match scene.materials[name].implementation() {
-            v2::MaterialImplementation::OpenPbr => None,
-            v2::MaterialImplementation::Source(program) => Some(program),
-        }).collect();
+        .filter_map(|name| mesh_stage_source(&scene.materials[name])).collect();
     if programs.is_empty() { return Ok(false); }
     fn world_medium(nodes: &[v2::Node]) -> bool {
         nodes.iter().any(|node| matches!(&node.kind,
@@ -1376,7 +1467,7 @@ pub(crate) fn source_mesh_stages(store: &disk_cache::Store, scene: &v2::Scene, b
 fn discover_mesh_stages(store: &disk_cache::Store, scene: &v2::Scene, base: &Path, device: Option<&wgpu::Device>) -> Result<std::collections::BTreeMap<String, Stages>> {
     let names = mesh_material_names(scene);
     let builtin=Stages {surface:true,..Default::default()};
-    let programs: Vec<_> = names.iter().filter(|name| matches!(scene.materials[*name].implementation(), v2::MaterialImplementation::Source(_))).collect();
+    let programs: Vec<_> = names.iter().filter(|name| mesh_stage_source(&scene.materials[*name]).is_some()).collect();
     let stages=if programs.is_empty() {std::collections::BTreeMap::new()} else {
         let compiler=Compiler::discover();
         let abi=abi();
@@ -1431,6 +1522,7 @@ fn discover_mesh_stages(store: &disk_cache::Store, scene: &v2::Scene, base: &Pat
                     && openpbr_interior(material, animated.get(&name)),
                 ..builtin
             },
+            v2::MaterialImplementation::Source(_) if material.graph.is_some() => builtin,
             v2::MaterialImplementation::Source(_) => stages[&name],
         };
         (name,stage)
@@ -1500,7 +1592,7 @@ pub(crate) fn validate_fixed_triangle_materials(scene: &v2::Scene, base: &Path) 
     if colliders.is_empty() { return Ok(()); }
     let bindings = fixed_triangle_materials(&scene.nodes, &colliders);
     let sources = bindings.into_iter().filter(|&(_, name)| scene.materials.get(name)
-        .is_some_and(|material| matches!(material.implementation(), v2::MaterialImplementation::Source(_))));
+        .and_then(mesh_stage_source).is_some());
     let mut sources = sources.peekable();
     if sources.peek().is_none() { return Ok(()); }
     scene.validate_content(false)?;
@@ -1550,7 +1642,7 @@ pub(crate) fn install<'a>(
         let mut binding = SurfaceSource::new(&p.name, p.inputs.iter().filter_map(|(name, value)|
             value.get("attribute").is_some().then_some(name.as_str())));
         binding.buffers = p.buffers.iter().map(|(k,v)| (k.as_str(),v.as_str())).collect();
-        let (source, origin) = if !scene.programs.contains_key(&p.name) && vork_slang::module_source(&p.name).is_none() {
+        let (source, origin) = if p.graph.is_none() && !scene.programs.contains_key(&p.name) && vork_slang::module_source(&p.name).is_none() {
             (p.source.clone().context("imported program source")?, base.join("imported.slang"))
         } else {
             binding.source(scene, base)?
@@ -1654,10 +1746,13 @@ pub(crate) fn install<'a>(
         let words = program.inputs.effect_words(&p.inputs, &dynamic)
             .with_context(|| format!("materials.{name}.inputs: program {}: closure effects", p.name))?;
         let live_texels = p.images.iter().any(|i| i.source.changes_between_frames());
-        let facts = ProgramFacts::from_probe(&probes[&index], &words, &p.unit_alpha_words(&program.inputs));
+        let facts = match &p.graph {
+            Some(graph) => ProgramFacts::from_graph(graph, program.capabilities),
+            None => ProgramFacts::from_probe(&probes[&index], &words, &p.unit_alpha_words(&program.inputs)),
+        };
         let capabilities = facts.transport.capabilities;
         // AOV-specific image dependencies are not proven by the surface probe.
-        let prune_clay_images = scene.render.settings.object_grey && !capabilities.hair
+        let prune_clay_images = p.graph.is_none() && scene.render.settings.object_grey && !capabilities.hair
             && !(needs_aovs && program.aov.is_some());
         let clay_images = prune_clay_images.then(|| {
             program.inputs.fields.iter().filter(|field| field.ty == vork_slang::Type::Image
@@ -2052,6 +2147,14 @@ fn validate_bound_geometry(
                 _ => (Vec::new(), false),
             };
             for name in materials {
+                if let Some(graph) = &scene.materials[name].graph
+                    && matches!(node.kind, v2::NodeKind::Mesh { .. })
+                {
+                    validate_graph_attributes(name, graph, |attribute| {
+                        let buffer = crate::attributes::resolve(scene, node, attribute)?;
+                        crate::attributes::arity(scene.buffers[buffer].element_type)
+                    })?;
+                }
                 if scene.materials[name].implementation() == v2::MaterialImplementation::OpenPbr {
                     for (input,value) in &scene.materials[name].inputs {
                         if let Some(binding)=value.attribute_binding() {
@@ -4037,6 +4140,33 @@ mod bundled_origin_tests {
     }
 
     #[test]
+    fn implicit_graph_launch_uses_the_bound_surface_weights() -> Result<()> {
+        let renderer = pollster::block_on(Renderer::create(
+            crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile),
+        ))?;
+        let graph = |weight: f32| serde_json::json!({"graph":{
+            "nodes":{"paint":{"op":"noise3d","type":"color3"}},
+            "surface":{"op":"open_pbr_surface","base_color":{"node":"paint"},"subsurface_weight":weight}
+        }});
+        let mut scene = crate::test_scene(serde_json::json!({
+            "version":2,
+            "buffers":{"field":{"type":"f32","dims":[2,2,2]}},
+            "geometry":{"field":{"topology":"implicit","attributes":{"phi":"field"}}},
+            "materials":{"paint":graph(0.),"skin":graph(1.)},
+            "nodes":[{"type":"mesh","geometry":"field","materials":["paint"]},
+                     {"type":"mesh","geometry":"field","materials":["skin"]},{"type":"camera"}]
+        }), Path::new("."))?;
+        scene.render.settings = vork_scene::Profile::load("std/path")?.resolve(&Default::default())?;
+        let stages = mesh_stages(&renderer, &scene, Path::new("."))?;
+        normalize_launch_bindings(&renderer, &mut scene, Path::new("."), &stages, false)?;
+        let v2::NodeKind::Mesh { materials, .. } = &scene.nodes[0].kind else { unreachable!() };
+        assert_eq!(materials[0], "paint");
+        let v2::NodeKind::Mesh { materials, .. } = &scene.nodes[1].kind else { unreachable!() };
+        assert_eq!(scene.materials[&materials[0]].program, "std/openpbr");
+        Ok(())
+    }
+
+    #[test]
     fn launch_analysis_preserves_static_and_animated_implicit_inputs() -> Result<()> {
         let renderer = pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
         let mut scene = crate::test_scene(serde_json::json!({
@@ -4677,3 +4807,6 @@ pub(crate) fn preparation_workers() -> usize {
         .map_or(1, |sample| (sample.available.saturating_sub(gib) / (2 * gib)).max(1) as usize)
         .min(std::thread::available_parallelism().map_or(1, usize::from))
 }
+
+pub(crate) use graph_binding::validate_attributes as validate_graph_attributes;
+mod graph_binding;

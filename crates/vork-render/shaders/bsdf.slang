@@ -834,6 +834,24 @@ float3 transport_eval_and_pdf_mask(Closure c, float3 view, float3 direction, uin
         }
         return response;
     }
+    var interface_c=c;
+    interface_c.geometry_normal=prepared.interface_normal;
+    let ni=dot(prepared.interface_normal,direction);
+    float3 reflection_half=0.; float reflection_distribution=0.;
+    float3 specular=0.;
+    if ((mask&REG_RAY_SPECULAR)!=0u) {
+        specular=direct_brdf_prepared(interface_c,view,direction,REG_RAY_SPECULAR,float3(0.),prepared.metal_compensation,
+            1.,reflection_half,reflection_distribution);
+    }
+    // With no layers or glass the reflection is the entire specular event.
+    // The proposal has no coat selection or multiple-scattering branch.
+    if (mask==REG_RAY_SPECULAR && c.coat_weight==0. && c.fuzz_weight==0. && c.transmission_weight==0.
+            && prepared.coat_probability==0. && prepared.glass.probability==0.) {
+        if (ni>0. && need_pdf && (always_pdf || any(specular!=float3(0.)))) {
+            pdf=prepared.probabilities.y*(reflection_distribution*transport_visible_scale(interface_c,view)/4.);
+        }
+        return specular;
+    }
     var l=transport_layers<Unspecialized>(c,view,prepared.coat_albedo);
     let bump=transport_bump_shadow(c,direction,prepared);
     let behind=nd<=0.;
@@ -866,8 +884,7 @@ float3 transport_eval_and_pdf_mask(Closure c, float3 view, float3 direction, uin
             l.throughput=1.;
         }
     }
-    c.geometry_normal=prepared.interface_normal;
-    let ni=dot(c.geometry_normal,direction);
+    c=interface_c;
 #ifdef VORK_BASE_SURFACE
     TransmissionResponse tr={};
 #else
@@ -877,7 +894,6 @@ float3 transport_eval_and_pdf_mask(Closure c, float3 view, float3 direction, uin
     // Each lobe names its own event. The specular lobe reflects about the
     // corrected interface; the diffuse lobe keeps the authored normal, and
     // below it is a thin sheet's transmitted light.
-    let specular=(mask&REG_RAY_SPECULAR)!=0u ? direct_brdf_prepared(c,view,direction,REG_RAY_SPECULAR,float3(0.),prepared.metal_compensation) : float3(0.);
     var multiple=float3(0.);
 #ifndef VORK_BASE_SURFACE
     if ((mask&(REG_RAY_SPECULAR|REG_RAY_TRANSMISSION))!=0u && any(prepared.glass.normalization>float3(0.))) {
@@ -925,10 +941,8 @@ float3 transport_eval_and_pdf_mask(Closure c, float3 view, float3 direction, uin
                     pdf+=primary*transport_transmission_probability(c,view,direction,p)*tr.pdf;
 #endif
             } else if ((mask&REG_RAY_SPECULAR)!=0u) {
-                let h=normalize(view+direction);
-                let d=microfacet_distribution(c,h);
-                let reflection=transport_shared_interface(c) ? (1.-p.x)*transport_interface_reflection(c,view,h) : p.y;
-                pdf+=primary*reflection*(d*transport_visible_scale(c,view)/4.);
+                let reflection=transport_shared_interface(c) ? (1.-p.x)*transport_interface_reflection(c,view,reflection_half) : p.y;
+                pdf+=primary*reflection*(reflection_distribution*transport_visible_scale(c,view)/4.);
             }
         }
     }

@@ -78,6 +78,8 @@ ash = "0.38"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-metal = "0.3"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFNumber", "CFString", "alloc"] }
+objc2-io-kit = { version = "0.3", default-features = false, features = ["libc"] }
 
 [build-dependencies]
 serde = { version = "1", features = ["derive"] }

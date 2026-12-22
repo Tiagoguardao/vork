@@ -18,12 +18,13 @@ inputs skip block compression and use half-float precision.
 Sequences without an EXR framesPerSecond rate select frames by image.time × render.fps. When render.fps changes, multiply their image.time key values by old fps / new fps to keep the same source frames. Keep the key values unchanged for EXR sequences timed by framesPerSecond metadata.
 Texture transforms, footage and capture sampling: vork help images --all. Sound: vork help render --all.
 <!-- all -->
-To tile, scale and rotate a texture, set wrap_s and wrap_t to repeat and
-transform UVs and both UV derivatives in a surface program. Pass them to
+To tile a texture, set wrap_s and wrap_t to repeat. In a material graph,
+wire transformed UVs to an image node's texcoord input for colour textures.
+For custom Slang, transform UVs and both UV derivatives. Pass them to
 std.texture's texture_footprint and sample with texture_sample. For a rotated
 Non-Color normal map, use texture_normal with derived=true to rebuild its
 tangent frame from the transformed derivatives.
-image.file supports .mov/.mp4/.mkv/.webm (install ffmpeg and ffprobe), or %d/%04d
+image.file supports .mov/.mp4/.mkv/.webm (ffmpeg and ffprobe come with the macOS and Linux packages), or %d/%04d
 frame patterns. VP8/VP9 alpha uses FFmpeg libvpx.
 <!-- generated-limits:start -->
 A footage sequence field accepts a padding width of up to 20 digits.

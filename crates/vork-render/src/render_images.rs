@@ -317,6 +317,7 @@ impl CaptureView {
         let view = crate::view::ViewState::new(
             s,
             r,
+            &shared.geometry,
             &image.settings,
             ReadbackPrecision::Float,
             desc,

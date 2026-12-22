@@ -1346,7 +1346,7 @@ import bsdf;
             integrator, sampling, environment_links, medium, display, post, composite_projection, composite_optics, composite_sensor, composite_shutter, composite_step, camera_sample, camera_program, field_geometry, clay_key, clay_fill, clay_surface, photon_aperture, preview_film);
         let object = fields!(crate::GpuObject: model, previous_model, next_model, opacity, material_index, reserved, metadata, padding);
         let light = fields!(crate::lights::Light: shadow_offsets, position,
-            direction, radiance, params, emitter_u, emitter_v, emission, projection);
+            direction, radiance, params, emitter_u, emitter_v, emission, falloff, projection);
         let reflection: Value = serde_json::from_str(GI_RAY_COMPUTE.spirv_reflection).unwrap();
         macro_rules! camera_fields {($($field:ident:$rust:ty=>$slang:ident),*) => {fields!(crate::passes::decoupled::CameraConfig: $($field),*)};}
         let camera=crate::camera_native::camera_config_fields!(camera_fields);

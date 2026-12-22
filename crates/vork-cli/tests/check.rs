@@ -110,6 +110,7 @@ fn check_warns_once_for_open_solid_glass() {
     let corners = [[0, 1, 0], [1, 0, 0], [0, 0, 1], [-1, 0, 0], [0, 0, -1], [0, -1, 0]];
     let dome = [[0, 2, 1], [0, 3, 2], [0, 4, 3], [0, 1, 4]];
     let sphere = [dome, [[5, 1, 2], [5, 2, 3], [5, 3, 4], [5, 4, 1]]].concat();
+    let inverted: Vec<_> = sphere.iter().map(|&[a, b, c]| [a, c, b]).collect();
     let split: Vec<_> = sphere.iter().flatten().map(|&i| corners[i]).collect();
     let uv: Vec<_> = sphere.iter().flat_map(|_| [[0, 0], [1, 0], [0, 1]]).collect();
     let mut mixed = split.clone();
@@ -133,6 +134,10 @@ fn check_warns_once_for_open_solid_glass() {
                 "attributes": {"POSITION": {"type": "vec3", "data": corners}},
                 "indices": {"type": "u32", "data": sphere.as_flattened()}
             },
+            "inside_out": {
+                "attributes": {"POSITION": {"type": "vec3", "data": corners}},
+                "indices": {"type": "u32", "data": inverted.as_flattened()}
+            },
             "split_sphere": {"attributes": {
                 "POSITION": {"type": "vec3", "data": split},
                 "TEXCOORD_0": {"type": "vec2", "data": uv}
@@ -153,6 +158,7 @@ fn check_warns_once_for_open_solid_glass() {
             {"type": "mesh", "name": "key_top", "geometry": "dome", "materials": ["key_glass"],
                 "instances": {"attributes": {"TRANSLATION": "key_positions"}}},
             {"type": "mesh", "name": "sphere", "geometry": "sphere", "materials": ["key_glass"]},
+            {"type": "mesh", "name": "bad_glass", "geometry": "inside_out", "materials": ["key_glass"]},
             {"type": "mesh", "name": "split", "geometry": "split_sphere", "materials": ["key_glass"]},
             {"type": "mesh", "name": "disconnected_trim", "geometry": "mixed", "materials": ["key_glass", "opaque"]},
             {"type": "mesh", "name": "thin_sheet", "geometry": "sheet", "materials": ["sheet_glass"]},
@@ -167,7 +173,186 @@ fn check_warns_once_for_open_solid_glass() {
         let glass: Vec<_> = stderr.lines().filter(|line| line.contains("on an open surface")).collect();
         assert_eq!(glass.len(), 1, "{profile}: {stderr}");
         assert!(glass[0].contains("object `key_top` uses solid glass material `key_glass`"), "{stderr}");
+        assert!(glass[0].contains("4 open edges"), "{stderr}");
+        assert!(dome.iter().any(|&[_, a, b]| {
+            let a = corners[a].map(|x| x as f32);
+            let b = corners[b].map(|x| x as f32);
+            glass[0].contains(&format!("{a:?} to {b:?}")) || glass[0].contains(&format!("{b:?} to {a:?}"))
+        }), "expected endpoints on the open rim: {stderr}");
+        let inverted: Vec<_> = stderr.lines().filter(|line| line.contains("negative signed volume")).collect();
+        assert_eq!(inverted.len(), 1, "{profile}: {stderr}");
+        assert!(inverted[0].contains("object `bad_glass` uses solid glass material `key_glass`"), "{stderr}");
         assert!(glass[0].contains("Close the mesh, or set geometry_thin_walled: true"), "{stderr}");
+    }
+}
+
+// #6809, the archived sapphire pane and both landing review meshes.
+#[test]
+fn glass_pane_winding_and_missing_triangle() {
+    let mut scene = json!({"version":2, "materials":{"glass":{"inputs":{"transmission_weight":1}}},
+        "nodes":[{"type":"camera"}, {"type":"mesh","name":"pane","materials":["glass"],
+            "geometry":{"attributes": {"POSITION": {"type": "vec3", "data": [[-0.025, -0.0005, -0.025], [0.025, -0.0005, -0.025], [0.025, 0.0005, -0.025], [-0.025, 0.0005, -0.025], [-0.025, -0.0005, 0.025], [0.025, -0.0005, 0.025], [0.025, 0.0005, 0.025], [-0.025, 0.0005, 0.025]]}}, "indices": {"type": "u32", "data": [0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 2, 3, 7, 2, 7, 6, 1, 2, 6, 1, 6, 5, 3, 0, 4, 3, 4, 7]}}}]});
+    let run = |scene: &Value| {
+        let out = check(scene);
+        let log = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{log}");
+        log
+    };
+    assert!(!run(&scene).contains("object `pane`"));
+    let reverse_winding = |scene: &mut Value| {
+        for tri in scene["nodes"][1]["geometry"]["indices"]["data"].as_array_mut().unwrap().chunks_exact_mut(3) {
+            tri.swap(1, 2);
+        }
+    };
+    reverse_winding(&mut scene);
+    let log = run(&scene);
+    assert!(log.contains("object `pane`") && log.contains("negative signed volume"), "{log}");
+    scene["nodes"][1]["geometry"]["indices"]["data"].as_array_mut().unwrap().truncate(33);
+    let log = run(&scene);
+    assert!(log.contains("3 open edges") && log.matches("] to [").count() == 3, "{log}");
+}
+
+#[test]
+fn glass_cavity_at_ray_edge_and_reversed_first_face() {
+    let mesh = |name: &str, points: &[[i32; 3]]| json!({
+        "name": name, "type":"mesh", "materials":["glass"],
+        "geometry":{"attributes":{"POSITION":{"type":"vec3","data":points}}}
+    });
+    let cube = [[0, 0, 39], [1, -1, 39], [1, 0, 38], [0, 0, 39], [1, 0, 40], [1, -1, 39], [0, 0, 39], [1, 0, 38], [1, 1, 39], [0, 0, 39], [1, 1, 39], [1, 0, 40], [2, 0, 39], [1, 0, 38], [1, -1, 39], [2, 0, 39], [1, -1, 39], [1, 0, 40], [2, 0, 39], [1, 1, 39], [1, 0, 38], [2, 0, 39], [1, 0, 40], [1, 1, 39], [-50, -50, 50], [-50, 50, 50], [-50, 50, -50], [-50, -50, 50], [-50, 50, -50], [-50, -50, -50], [50, -50, -50], [50, 50, -50], [50, 50, 50], [50, -50, -50], [50, 50, 50], [50, -50, 50], [50, -50, -50], [50, -50, 50], [-50, -50, 50], [50, -50, -50], [-50, -50, 50], [-50, -50, -50], [-50, 50, -50], [-50, 50, 50], [50, 50, 50], [-50, 50, -50], [50, 50, 50], [50, 50, -50], [-50, 50, -50], [50, 50, -50], [50, -50, -50], [-50, 50, -50], [50, -50, -50], [-50, -50, -50], [-50, -50, 50], [50, -50, 50], [50, 50, 50], [-50, -50, 50], [50, 50, 50], [-50, 50, 50]];
+    let mixed = [[-4, 0, 0], [0, 0, -4], [0, -4, 0], [-4, 0, 0], [0, -4, 0], [0, 0, 4], [-4, 0, 0], [0, 4, 0], [0, 0, -4], [-4, 0, 0], [0, 0, 4], [0, 4, 0], [4, 0, 0], [0, -4, 0], [0, 0, -4], [4, 0, 0], [0, 0, 4], [0, -4, 0], [4, 0, 0], [0, 0, -4], [0, 4, 0], [4, 0, 0], [0, 4, 0], [0, 0, 4], [-2, 0, 0], [0, 0, -2], [0, -2, 0], [-2, 0, 0], [0, 0, 2], [0, -2, 0], [-2, 0, 0], [0, 0, -2], [0, 2, 0], [-2, 0, 0], [0, 2, 0], [0, 0, 2], [2, 0, 0], [0, 0, -2], [0, -2, 0], [2, 0, 0], [0, -2, 0], [0, 0, 2], [2, 0, 0], [0, 2, 0], [0, 0, -2], [2, 0, 0], [0, 0, 2], [0, 2, 0]];
+    let scene = json!({"version":2, "materials":{"glass":{"inputs":{"transmission_weight":1}}},
+        "nodes":[{"type":"camera"},mesh("hollow_cube",&cube),mesh("mixed_faces",&mixed)]});
+    let out = check(&scene);
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{log}");
+    assert!(!log.contains("hollow_cube"), "{log}");
+    assert!(log.contains("mixed_faces") && log.contains("incident triangles"), "{log}");
+    assert!(!log.contains("negative signed volume"), "{log}");
+}
+
+#[test]
+fn glass_diagnostics_follow_connected_shells_across_material_ranges() {
+    let tetra = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+    let corners = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    let shell = |scale: f32, offset: f32, inward: bool| -> Vec<[f32; 3]> {
+        tetra.into_iter().flat_map(|[a,b,c]| if inward { [a,c,b] } else { [a,b,c] })
+            .map(|i| corners[i].map(|x| x * scale + offset)).collect()
+    };
+    let mesh = |name: &str, a: Vec<[f32; 3]>, b: Vec<[f32; 3]>, mats: [&str; 2]| json!({
+        "name": name, "type": "mesh", "materials": mats,
+        "geometry": {"attributes": {"POSITION": {"type": "vec3", "data": ([&a[..], &b[..]].concat())}},
+            "material_ranges": [{"start": 0, "count": a.len(), "material_index": 0},
+                                {"start": a.len(), "count": b.len(), "material_index": 1}]}
+    });
+    let mut overlapping_cavities = shell(4., 1., true);
+    overlapping_cavities.extend(shell(4., 2., true));
+    let mut vessel = shell(20., 0., false);
+    vessel.extend(shell(8., 1., true));
+    let scene = json!({"version": 2,
+        "programs": {"offset":{"source":"import vork; struct Inputs {}; float3 displace(DisplacementContext c, Inputs i) {return c.NORMAL*.1;} Closure surface(ShadingContext c, Inputs i) {return unlit(float3(1.));}"}},
+        "materials": {"glass": {"inputs": {"transmission_weight": 1}}, "opaque": {}, "trim": {"program":"offset"}},
+        "nodes": [{"type":"camera"},
+            mesh("displaced_face", shell(1.,0.,true)[..9].to_vec(), shell(1.,0.,true)[9..].to_vec(), ["glass","trim"]),
+            mesh("displaced_trim", shell(1.,0.,true), shell(1.,5.,false), ["glass","trim"]),
+            mesh("separate", shell(10.,0.,false), shell(1.,20.,true), ["glass","glass"]),
+            mesh("overlap", shell(30.,0.,false), overlapping_cavities, ["glass","glass"]),
+            mesh("mixed_certainty", shell(10.,0.,false), [shell(8.,1.,true), shell(1.,20.,true)].concat(), ["glass","glass"]),
+            mesh("protruding", shell(10.,0.,false), shell(8.,1.,true), ["glass","glass"]),
+            mesh("opaque_vessel", shell(10.,0.,false), shell(1.,1.,true), ["opaque","glass"]),
+            mesh("opaque_error", shell(10.,0.,true), shell(1.,20.,false), ["opaque","glass"]),
+            mesh("cavity", shell(10.,0.,false), shell(1.,1.,true), ["glass","glass"]),
+            mesh("two_inward", shell(1.,0.,true), shell(1.,2.,true), ["glass","glass"]),
+            mesh("double_outer", [shell(20.,0.,false), shell(8.,1.,false)].concat(), shell(1.,2.,true), ["glass","glass"]),
+            mesh("piece_in_cavity", vessel, shell(1.,2.,true), ["glass","glass"]),
+            mesh("same_material", shell(1.,0.,false)[..3].to_vec(), shell(1.,20.,false)[..3].to_vec(), ["glass","glass"]),
+            mesh("two_open", shell(1.,0.,false)[..3].to_vec(), shell(1.,20.,false)[..3].to_vec(), ["opaque","glass"])]
+    });
+    let output = check(&scene);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let inward: Vec<_> = stderr.lines().filter(|line| line.contains("negative signed volume")).collect();
+    assert!(inward.iter().any(|line| line.contains("object `displaced_face`") && line.contains("could not determine")), "{stderr}");
+    let mixed: Vec<_> = inward.iter().filter(|line| line.contains("object `mixed_certainty`")).collect();
+    assert!(mixed.iter().any(|line| line.contains("[1.0, 1.0, 1.0]") && line.contains("could not determine")), "{stderr}");
+    assert!(mixed.iter().any(|line| line.contains("[20.0, 20.0, 20.0]") && !line.contains("could not determine")), "{stderr}");
+    assert!(!inward.iter().any(|line| line.contains("object `cavity`") || line.contains("object `opaque_error`")), "{stderr}");
+    assert!(inward.iter().any(|line| line.contains("object `displaced_trim`")), "{stderr}");
+    assert!(inward.iter().any(|line| line.contains("object `two_inward`") && line.contains("2 inward-wound shells")), "{stderr}");
+    assert!(inward.iter().any(|line| line.contains("object `double_outer`")), "{stderr}");
+    assert!(inward.iter().any(|line| line.contains("object `overlap`")), "{stderr}");
+    assert!(inward.iter().any(|line| line.contains("object `protruding`")), "{stderr}");
+    assert!(inward.iter().any(|line| line.contains("object `opaque_vessel`")), "{stderr}");
+    assert!(inward.iter().any(|line| line.contains("object `separate`")), "{stderr}");
+    assert!(inward.iter().any(|line| line.contains("object `piece_in_cavity`") && line.contains("[2.0, 2.0, 2.0]")), "{stderr}");
+    let open = stderr.lines().find(|line| line.contains("object `two_open`")).unwrap();
+    assert!(stderr.lines().any(|line| line.contains("object `same_material`") && line.contains("6 open edges")), "{stderr}");
+    assert!(open.contains("object `two_open`") && open.contains("3 open edges") && open.contains("[20."), "{stderr}");
+}
+
+#[test]
+fn glass_touching_indexed_shells_keep_their_winding_beside_an_open_part() {
+    let mut scene = json!({"version":2, "materials":{"glass":{"inputs":{"transmission_weight":1}}},
+        "nodes":[{"type":"camera"}, {"type":"mesh", "name":"parts", "materials":["glass"],
+        "geometry":{"attributes":{
+            "POSITION":{"type":"vec3","data":[[0,0,0],[1,0,0],[0,1,0],[0,0,1],
+                [0,0,0],[1,0,0],[0,-1,0],[0,0,-1],[3,0,0],[4,0,0],[3,1,0]]},
+            "NORMAL":{"type":"vec3","data": (vec![[0,1,0]; 11])},
+            "TEXCOORD_0":{"type":"vec2","data":[[0,0],[0,0],[0,0],[0,0],
+                [1,0],[1,0],[1,0],[1,0],[0,0],[0,0],[0,0]]}},
+            "indices":{"type":"u32","data":[0,2,1,0,1,3,1,2,3,2,0,3,
+                4,5,6,4,7,5,5,7,6,6,7,4,8,9,10]}}}]});
+    let output = check(&scene);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && stderr.contains("negative signed volume") && stderr.contains("3 open edges"), "{stderr}");
+
+    // Independent attribute charts erase the index evidence at the shared edge.
+    // Report that the four-face junction makes the shell orientation ambiguous.
+    let mesh = &mut scene["nodes"][1]["geometry"];
+    let positions = mesh["attributes"]["POSITION"]["data"].clone();
+    let corners = mesh["indices"]["data"].as_array().unwrap()[..24].iter()
+        .map(|i| positions[i.as_u64().unwrap() as usize].clone()).collect::<Vec<_>>();
+    *mesh = json!({"attributes":{"POSITION":{"type":"vec3","data":corners},
+        "TEXCOORD_0":{"type":"vec2","data": (0..24).map(|i| [i,0]).collect::<Vec<_>>()}}});
+    let output = check(&scene);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && stderr.contains("4 incident triangles") && stderr.contains("winding cannot be verified"), "{stderr}");
+}
+
+#[test]
+fn glass_winding_uses_authored_positions_with_inactive_morphs_and_mirrored_placements() {
+    let dir = tempfile::tempdir().unwrap();
+    let nodes = json!([{"name":"ordinary","mesh":0},{"name":"mirrored","mesh":0,"scale":[-1,1,1],"translation":[30,0,0]}]);
+    let gltf = json!({
+        "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0,1]}], "nodes":nodes,
+        "meshes":[{"weights":[0], "primitives":[{"attributes":{"POSITION":0},"targets":[{"POSITION":1}],"material":0}]}],
+        "buffers":[{"uri":"shape.bin","byteLength":288}],
+        "bufferViews":[{"buffer":0,"byteLength":144},{"buffer":0,"byteOffset":144,"byteLength":144}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":12,"type":"VEC3","min":[0,0,0],"max":[1,1,1]},
+                     {"bufferView":1,"componentType":5126,"count":12,"type":"VEC3","min":[0,0,0],"max":[0,0,0]}],
+        "extensionsUsed":["KHR_materials_transmission","KHR_materials_volume"],
+        "materials":[{"name":"window","extensions":{"KHR_materials_transmission":{"transmissionFactor":1},
+            "KHR_materials_volume":{"thicknessFactor":1}}}]
+    });
+    std::fs::write(dir.path().join("shape.gltf"), gltf.to_string()).unwrap();
+    let scene = json!({"version":2, "nodes":[{"type":"camera"},{"type":"asset","name":"glass_parts","file":"shape.gltf"}]});
+    let file = dir.path().join("scene.json");
+    std::fs::write(&file, scene.to_string()).unwrap();
+    let vertices = [[0f32,0.,0.],[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]];
+    for inward in [false,true] {
+        let mut bytes = Vec::new();
+        for [a,b,c] in [[0,2,1],[0,1,3],[1,2,3],[2,0,3]] {
+            for i in if inward { [a,c,b] } else { [a,b,c] } {
+                bytes.extend(vertices[i].into_iter().flat_map(f32::to_le_bytes));
+            }
+        }
+        bytes.resize(288,0);
+        std::fs::write(dir.path().join("shape.bin"), bytes).unwrap();
+        let result = Command::new(support::binary()).arg("check").arg(&file).args(["--profile","std/path"]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{stderr}");
+        let inverted: Vec<_> = stderr.lines().filter(|l| l.contains("negative signed volume")).collect();
+        assert_eq!(inverted.len(), if inward { 2 } else { 0 }, "{stderr}");
+        assert!(inverted.iter().all(|l| l.contains("[0.0, 0.0, 0.0]")), "{stderr}");
     }
 }
 
@@ -175,16 +360,20 @@ fn check_warns_once_for_open_solid_glass() {
 fn check_uses_imported_wall_type_for_open_glass() {
     let dir = tempfile::tempdir().unwrap();
     let positions = [0_f32, 0., 0., 1., 0., 0., 0., 1., 0.];
-    let bytes: Vec<_> = positions.into_iter().flat_map(f32::to_le_bytes).collect();
+    let bytes: Vec<_> = positions.into_iter().chain([0., 1., 0.,0.,0., 1.,0.,0.]).flat_map(f32::to_le_bytes).collect();
     std::fs::write(dir.path().join("triangle.bin"), bytes).unwrap();
     let mut nodes = vec![json!({"type":"camera", "translation":[0,0,3]})];
     for (wall, thickness) in [("solid", 1), ("thin", 0)] {
         let gltf = json!({
-            "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0]}],
-            "nodes":[{"mesh":0}], "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],
-            "buffers":[{"uri":"triangle.bin","byteLength":36}],
-            "bufferViews":[{"buffer":0,"byteLength":36}],
-            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],
+            "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0,1,2]}],
+            "nodes":[{"mesh":0,"name":"left"},{"mesh":0,"name":"right","translation":[3,0,0]},{"name":"moving_sibling"}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],
+            "buffers":[{"uri":"triangle.bin","byteLength":68}],
+            "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":8},{"buffer":0,"byteOffset":44,"byteLength":24}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+                {"bufferView":1,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},
+                {"bufferView":2,"componentType":5126,"count":2,"type":"VEC3"}],
+            "animations":[{"channels":[{"sampler":0,"target":{"node":2,"path":"translation"}}],"samplers":[{"input":1,"output":2}]}],
             "extensionsUsed":["KHR_materials_transmission","KHR_materials_volume"],
             "materials":[{"name":"GLTF Glass","extensions":{
                 "KHR_materials_transmission":{"transmissionFactor":1},
@@ -225,14 +414,17 @@ Connections: {{
         }
     }
     let scene = dir.path().join("scene.json");
-    std::fs::write(&scene, json!({"version":2, "nodes":nodes}).to_string()).unwrap();
+    std::fs::write(&scene, json!({"version":2, "nodes":nodes, "animation":[{"clip":{"target":"gltf_solid"}}]}).to_string()).unwrap();
     for profile in ["std/path", "std/final", "std/previs"] {
         let result = Command::new(support::binary()).arg("check").arg(&scene)
             .args(["--profile", profile]).output().unwrap();
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(result.status.success(), "{profile}: {stderr}");
         let warnings: Vec<_> = stderr.lines().filter(|line| line.contains("on an open surface")).collect();
-        assert_eq!(warnings.len(), 2, "{profile}: {stderr}");
+        assert_eq!(warnings.len(), 3, "{profile}: {stderr}");
+        for child in ["left[0]", "right[1]"] {
+            assert!(warnings.iter().any(|line| line.contains("gltf_solid") && line.contains(child)), "{profile}: {stderr}");
+        }
         for (object, material) in [("fbx_solid", "/Materials/FBX Glass"), ("gltf_solid", "GLTF Glass")] {
             let warning = format!("object `{object}` uses solid glass material `{material}`");
             assert!(warnings.iter().any(|line| line.contains(&warning)), "{profile}: {stderr}");

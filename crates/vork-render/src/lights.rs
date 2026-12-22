@@ -26,6 +26,15 @@ pub(crate) fn photon_lamp(
     {
         return false;
     }
+    // Receiver-dependent emission has no corresponding forward photon launch.
+    // Keep these paths with the ordinary path estimator. The existing angular
+    // extent bound admits two-sided spheres only when the caster is outside.
+    if let NodeKind::Light { emitter_shape, radius, .. } = &node.node.kind
+        && *radius > 0. && matches!(emitter_shape,
+            Some(vork_scene::EmitterShape::ReceiverFacingDisk))
+    {
+        return false;
+    }
     let no_range = node.embedded.and_then(|entry| entry.3).unwrap_or(0.) <= 0.;
     let position = world.transform_point3(Vec3::ZERO);
     let distance_to_caster = |min_scale: f32| {
@@ -79,11 +88,12 @@ impl InstalledScene {
     /// Diagnose the pose at this request. Planar area emitters have no interior.
     pub(crate) fn warn_enclosing_lights(&self, request: &vork_time::Request) {
         use vork_scene::LightShape;
-        let spherical = |shape: &LightShape| matches!(shape, LightShape::Point | LightShape::Spot);
+        let spherical = |shape: &LightShape, emitter| matches!(shape, LightShape::Point | LightShape::Spot)
+            && !matches!(emitter, Some(vork_scene::EmitterShape::ReceiverFacingDisk));
         if !self.light_plan.nodes.iter().any(|&id| {
             let node = &self.nodes[id];
-            matches!(&node.node.kind, NodeKind::Light { shape, radius, .. }
-                if spherical(shape) && (*radius > 0. || node.dynamic))
+            matches!(&node.node.kind, NodeKind::Light { shape, radius, emitter_shape, .. }
+                if spherical(shape, *emitter_shape) && (*radius > 0. || node.dynamic))
         }) {
             return;
         }
@@ -98,8 +108,8 @@ impl InstalledScene {
         let camera_position = worlds[camera].transform_point3(Vec3::ZERO);
         let emitters = self.light_plan.nodes.iter().filter_map(|&id| {
             let node = &values[id].as_ref().unwrap_or(&self.nodes[id]).node;
-            let NodeKind::Light { shape, radius, energy, color, .. } = &node.kind else { return None };
-            (spherical(shape) && *radius > 0. && energy.unwrap_or(shape.default_energy()) > 0.
+            let NodeKind::Light { shape, radius, energy, color, emitter_shape, .. } = &node.kind else { return None };
+            (spherical(shape, *emitter_shape) && *radius > 0. && energy.unwrap_or(shape.default_energy()) > 0.
                 && color.is_none_or(|rgb| rgb.iter().any(|&value| value > 0.)))
                 .then(|| (&node.name, *radius, worlds[id].transform_point3(Vec3::ZERO)))
         }).collect::<Vec<_>>();
@@ -147,14 +157,22 @@ pub(super) struct Light {
     pub shadow_offsets: [u32; constants::LIGHT_SHADOW_OFFSET_WORDS],
     pub position: [f32; 4],   // xyz, kind (sun=0, point=1, spot=2, area=3)
     pub direction: [f32; 4],  // xyz, spot outer cosine or area parallelogram area
-    pub radiance: [f32; 4],   // rgb, inner cosine
+    pub radiance: [f32; 4],   // rgb, spot inner cosine or area face address + 1 (sign bit mirrors X)
     pub params: [f32; 4],     // score run end, emitter size, inclusive power prefix, run power
     pub emitter_u: [f32; 4],  // area edge + ellipse flag
     pub emitter_v: [f32; 4],  // area edge + spread tangent
     pub emission: [f32; 4], // source rotation quaternion xyz (positive w), profile table address
+    pub falloff: [f32; 4], // smoothing in squared metres, finite shape, reserved, reserved
     pub projection: [f32; 4], // world width/tan(half angle), range, glTF flag, min/max offset
 }
 impl Light {
+    pub(super) fn selection_power(&self) -> f64 {
+        let peak = f32::from_bits(self.shadow_offsets[vork_slang::registry::LIGHT_PROFILE_GUIDE_WORD]);
+        let scale = if peak > 0. { f64::from(peak) } else { 1. };
+        let power = self.radiance[..3].iter().zip(crate::constants::LUMINANCE_REC709)
+            .map(|(&v,c)| f64::from(v)*f64::from(c)).sum::<f64>();
+        (power.max(0.) * scale).min(f64::from(f32::MAX))
+    }
     pub(super) fn camera_sphere_radius(&self) -> Option<f32> {
         (matches!(self.position[3], 1. | 2.)
             && self.params[1] > 0.
@@ -163,6 +181,13 @@ impl Light {
         .then_some(self.params[1])
     }
 }
+#[derive(Clone, Copy)]
+pub(super) struct FaceImage {
+    pub tag: u32,
+    pub mean: [f64; 3],
+    pub peak_ratio: [f64; 3],
+    pub angular_peak: f32,
+}
 #[derive(Clone)]
 pub(super) struct LightPlan {
     pub nodes: Vec<usize>,
@@ -170,6 +195,8 @@ pub(super) struct LightPlan {
     volume: bool,
     pub camera_spheres: bool,
     pub blackbody: Option<crate::light_temperature::Table>,
+    pub face_images: std::collections::HashMap<usize, FaceImage>,
+    pub profile_peaks: std::collections::HashMap<usize,f32>,
     pub photon_caustics: bool,
     pub light_groups: Vec<String>,
 }
@@ -200,7 +227,7 @@ impl LightPlan {
                 | if volume { constants::RAY_VOLUME } else { 0 };
             (dynamic || mask & consumers != 0).then_some(id)
         }).collect();
-        let plan = Self { nodes, limit, volume, camera_spheres, blackbody: None, photon_caustics: false, light_groups: Vec::new() };
+        let plan = Self { nodes, limit, volume, camera_spheres, blackbody: None, face_images: Default::default(), profile_peaks: Default::default(), photon_caustics: false, light_groups: Vec::new() };
         let capacity = plan.capacity();
         let storage = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
         let bytes = capacity.max(1) as u64 * std::mem::size_of::<Light>() as u64;
@@ -252,6 +279,31 @@ impl LightPlan {
         Ok(lights)
     }
 
+    pub(super) fn evaluated_power(&self, id: usize, name: &str, shape: &vork_scene::LightShape,
+        intensity: Option<f32>, color: Option<[f32; 3]>, temperature: Option<f32>) -> Result<[f32; 3]> {
+        let intensity = intensity.unwrap_or(shape.default_energy());
+        let color = color.unwrap_or(shape.default_color(false));
+        let mut tint = [1.; 3];
+        if let Some(kelvin) = temperature {
+            let table = self.blackbody.as_deref().context("light temperature without an installed blackbody table")?;
+            tint = crate::light_temperature::blackbody(table, kelvin)?;
+        }
+        if self.profile_peaks.get(&id) == Some(&0.) { return Ok([0.; 3]); }
+        if let Some(face) = self.face_images.get(&id) {
+            let power: [f64; 3] = std::array::from_fn(|c|
+                f64::from(color[c]) * f64::from(tint[c]) * f64::from(intensity) * face.mean[c]);
+            let minimum = f64::from(f32::MIN_POSITIVE);
+            let maximum = f64::from(f32::MAX);
+            if power.iter().any(|&v| v != 0. && !(minimum..=maximum).contains(&v.abs())) {
+                crate::warnings::first_approximation("rectangle_face_power_range", serde_json::json!({"light":name}),
+                    format!("rectangle light {name:?}: face-filtered power outside the GPU range; channels below {minimum:e} W use zero and channels above {maximum:e} W use the maximum. Adjust the light energy or face image intensity"));
+            }
+            Ok(power.map(|v| if v.abs() < minimum { 0. } else { v.clamp(-maximum, maximum) as f32 }))
+        } else {
+            Ok(std::array::from_fn(|c| color[c] * tint[c] * intensity))
+        }
+    }
+
     pub(super) fn evaluate_one(
         &self,
         slot: usize,
@@ -266,6 +318,8 @@ impl LightPlan {
             color,
             temperature,
             energy: intensity,
+            falloff_smooth,
+            emitter_shape,
             angle,
             radius,
             spot_size,
@@ -280,13 +334,7 @@ impl LightPlan {
             unreachable!()
         };
         let height = height.as_ref().unwrap_or(width);
-        let intensity = intensity.unwrap_or(shape.default_energy());
-        let mut color = color.unwrap_or(shape.default_color(false));
-        if let Some(kelvin) = temperature {
-            let table = self.blackbody.as_deref().context("light temperature without an installed blackbody table")?;
-            let tint = crate::light_temperature::blackbody(table, *kelvin)?;
-            color = std::array::from_fn(|c| color[c] * tint[c]);
-        }
+        let color = self.evaluated_power(id, &nodes[id].node.name, shape, *intensity, *color, *temperature)?;
         let (size, kind, inner, outer) = match shape {
             LightShape::Sun => (angle * 0.5, 0., 0., 0.),
             LightShape::Point => (*radius, 1., 0., std::f32::consts::FRAC_PI_4),
@@ -330,6 +378,13 @@ impl LightPlan {
         } else {
             size
         };
+        let mut face_tag = 0;
+        if let Some(face) = self.face_images.get(&id) {
+            let tag = face.tag;
+            // The right-handed emitter frame follows local Y and forward.
+            let mirrored = tag != 0 && frame.x_axis.truncate().dot(worlds[id].x_axis.truncate()) < 0.;
+            face_tag = tag | (u32::from(mirrored) << 31);
+        }
         let mut light = Light {
             shadow_offsets: [0; constants::LIGHT_SHADOW_OFFSET_WORDS],
             emitter_u,
@@ -338,12 +393,18 @@ impl LightPlan {
             position: position.extend(kind).to_array(),
             direction: direction.extend(outer.cos()).to_array(),
             radiance: [
-                color[0] * intensity,
-                color[1] * intensity,
-                color[2] * intensity,
-                inner.cos(),
+                color[0],
+                color[1],
+                color[2],
+                if kind == 3. { f32::from_bits(face_tag) } else { inner.cos() },
             ],
             params: [0., size, 0., 0.],
+            falloff: [*falloff_smooth, match emitter_shape {
+                None => 0.,
+                Some(vork_scene::EmitterShape::OutwardSphere) => vork_slang::registry::EMITTER_OUTWARD_SPHERE,
+                Some(vork_scene::EmitterShape::TwoSidedSphere) => vork_slang::registry::EMITTER_TWO_SIDED_SPHERE,
+                Some(vork_scene::EmitterShape::ReceiverFacingDisk) => vork_slang::registry::EMITTER_RECEIVER_DISK,
+            }, 0., 0.],
             projection: [
                 outer.tan(),
                 nodes[id].embedded.and_then(|e| e.3).unwrap_or(0.),
@@ -371,7 +432,17 @@ impl LightPlan {
             light.direction[3] = area;
             if area == 0. {
                 light.radiance[..3].fill(0.);
+            } else if let Some(face) = self.face_images.get(&id).filter(|face| face.tag != 0) {
+                let gain = if light.emitter_v[3] != 0. { f64::from(light.projection[3]) } else { 1. };
+                let gain = gain * f64::from(face.angular_peak) / (std::f64::consts::PI * f64::from(area));
+                if (0..3).any(|c| f64::from(color[c]).abs() * face.peak_ratio[c] * gain > f64::from(f32::MAX)) {
+                    crate::warnings::first_approximation("rectangle_face_radiance_range", serde_json::json!({"light":nodes[id].node.name}),
+                        format!("rectangle light {:?}: peak face radiance exceeds the finite GPU range; out-of-range radiance is capped. Reduce light energy or the image intensity", nodes[id].node.name));
+                }
             }
+        }
+        if let Some(&peak) = self.profile_peaks.get(&id) {
+            light.shadow_offsets[vork_slang::registry::LIGHT_PROFILE_GUIDE_WORD] = peak.to_bits();
         }
         light.shadow_offsets[vork_slang::registry::LIGHT_FIBRE_SLOT_WORD] = slot as u32;
         light.shadow_offsets[constants::LIGHT_CONTRIBUTION_WORD] =
@@ -395,6 +466,19 @@ impl LightPlan {
         if self.photon_caustics
             && photon_lamp(&nodes[id], id, light.shadow_offsets[constants::LIGHT_CONTRIBUTION_WORD], links, worlds[id], None, false)
         {
+            if let Some(face) = self.face_images.get(&id) {
+                // A source can own a single ticket in the 24-bit launch distribution.
+                let max_inverse_probability = f64::from(1u32 << 24);
+                // The cap proposal is bounded by twice the peak of the beam.
+                // The tangent proposal is used only for tan² <= 3, where its
+                // cos⁴ tan² / 3 factor is at most one.
+                let max_direction_weight = 2. * f64::from(light.projection[3]).max(1.);
+                if (0..3).any(|c| f64::from(color[c]).abs() * face.peak_ratio[c] * f64::from(face.angular_peak)
+                    * max_direction_weight * max_inverse_probability > f64::from(f32::MAX)) {
+                    crate::warnings::first_approximation("rectangle_face_photon_range", serde_json::json!({"light":nodes[id].node.name}),
+                        format!("rectangle light {:?}: source weighting can exceed the finite GPU photon power range; overflowing photon channels are capped. Reduce the light energy or face image intensity", nodes[id].node.name));
+                }
+            }
             // Mark static/mask eligibility; photon_bounds::Frame resolves the
             // distance-dependent LIGHT_RAY_PHOTON bit against the sampled aperture.
             light.shadow_offsets[constants::LIGHT_RAY_WORD] |= vork_slang::registry::LIGHT_RAY_PHOTON_CANDIDATE;
@@ -435,6 +519,10 @@ fn photon_lamp_admits_small_and_delta_lights_and_rejects_broad_sources() {
     let cases = [
         (serde_json::json!({"type":"light","shape":"point","energy":100,"radius":0}), true),
         (serde_json::json!({"type":"light","shape":"point","energy":100,"radius":0.1}), true),
+        (serde_json::json!({"type":"light","shape":"spot","radius":0.1,"emitter_shape":"two_sided_sphere"}), true),
+        (serde_json::json!({"type":"light","shape":"spot","radius":0.8,"emitter_shape":"two_sided_sphere"}), false),
+        (serde_json::json!({"type":"light","shape":"point","radius":0.1,"emitter_shape":"receiver_facing_disk"}), false),
+        (serde_json::json!({"type":"light","shape":"point","radius":0.1,"falloff_smooth":1}), true),
         (serde_json::json!({"type":"light","shape":"point","energy":100,"radius":0.8}), false),
         (serde_json::json!({"type":"light","shape":"spot","energy":100,"radius":0,"spot_size":0.7,"spot_blend":0.2}), true),
         (serde_json::json!({"type":"light","shape":"sun","energy":5,"angle":0.05}), true),

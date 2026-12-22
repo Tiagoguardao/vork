@@ -311,8 +311,10 @@ float3 height_color(uint base, uint slot, float fallback) {
                   height_input(base, slot, 2, fallback));
 }
 HeightTerm height_term(uint base, uint term) {
-    HeightTerm t;
+    HeightTerm t={};
     t.density = height_input(base, term * 3u, 0, term == 0u ? .01 : 0.);
+    // An absent layer has no optical depth. Skip its remaining table and spectral reads.
+    if(t.density==0.) return t;
     t.falloff = height_input(base, term * 3u + 1u, 0, term == 0u ? .1 : 0.);
     t.base_height = height_input(base, term * 3u + 2u, 0, 0.);
     t.scattering = path_spectrum(height_color(base, 6u + 2u*term, 1.));
@@ -1011,7 +1013,9 @@ EquiangularDistance medium_point_arc(float3 origin,float3 direction,float limit,
         arc.upper=atan2(upper-arc.projection,arc.height);
     }
 #endif
-    if(light.position.w==2. && light.direction.w>=0.) {
+    // The center cone does not bound rays from an explicit finite emitter.
+    // Retain the whole segment as proposal support and evaluate the exact cone at the sample.
+    if(light.position.w==2. && light.direction.w>=0. && !(light.falloff.y!=0. && light.params.y>0.)) {
         let axis=normalize(light.direction.xyz);
         let a=dot(axis,normal/arc.height);let b=dot(axis,direction);
         let amplitude=length(float2(a,b));

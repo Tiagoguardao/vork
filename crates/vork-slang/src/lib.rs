@@ -21,6 +21,18 @@ mod inproc;
 #[doc(hidden)]
 pub use inproc::{CompilerBatch, CompilerScope};
 mod stdlib_cache;
+
+/// A compiled shader or driver cache could not be persisted. Setup can
+/// defer this work, while package builders require a complete checkpoint.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct PersistenceFailure;
+
+impl std::fmt::Display for PersistenceFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("shader cache persistence failed")
+    }
+}
 #[doc(hidden)]
 pub mod host_memory;
 #[doc(hidden)]
@@ -113,6 +125,7 @@ mod declarations;
 mod hair;
 pub use hair::{HAIR_VEC4S, hair_fields};
 mod openpbr;
+pub mod material_graph;
 pub use openpbr::BLEND_LOBES;
 mod native_blend;
 mod native_value;

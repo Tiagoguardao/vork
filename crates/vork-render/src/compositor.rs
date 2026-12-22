@@ -34,6 +34,7 @@ pub(crate) struct Dependencies {
     pub ids: bool,
     pub normals: bool,
     pub motion: bool,
+    pub vector: bool,
     pub aovs: bool,
     pub aov_output: bool,
     pub light_groups: bool,
@@ -42,14 +43,30 @@ pub(crate) struct Dependencies {
     pub lighting_layers: bool,
     pub variance: bool,
     pub denoise_guides: bool,
+    pub world_normal: bool,
+    pub uv: bool,
+    pub ao: bool,
+    pub material_index: bool,
+    pub sample_count: bool,
+    pub mist: bool,
+    pub lobe_colors: bool,
+    pub position: bool,
     pub extra_guides: bool,
     pub coverage: bool,
     pub catcher: bool,
     pub images: bool,
 }
 impl Dependencies {
+    pub fn surface_passes(self) -> bool {
+        self.mist || self.world_normal || self.uv || self.ao || self.lobe_colors
+            || self.material_index || self.position
+    }
     pub fn path_passes(self) -> bool {
+        self.sample_count || self.position || self.requires_fixed_sampling()
+    }
+    pub fn requires_fixed_sampling(&self) -> bool {
         self.lighting_layers || self.variance || self.denoise_guides || self.extra_guides
+            || self.mist || self.world_normal || self.uv || self.ao || self.lobe_colors
     }
     /// Clay keeps its centre-lighting policy. Four subpixel visibility rays
     /// are the minimum for the opt-in matte, independently of the light budget.
@@ -185,9 +202,10 @@ fn output_dependencies<'a>(
     let (mut output_dependencies, _) = dependencies_from(scene.compositor(), proof);
     if !options.gpu_color && !readback.color && !readback.color16 && !readback.float.color {output_dependencies=Default::default();}
     output_dependencies.depth |= readback.depth_ids || readback.float.depth;
-    output_dependencies.ids |= readback.depth_ids;
+    output_dependencies.ids |= readback.depth_ids || readback.path_passes.material_index;
     output_dependencies.normals |= readback.normals || readback.float.normals;
-    output_dependencies.motion |= readback.motion || readback.float.motion;
+    output_dependencies.vector = readback.path_passes.vector;
+    output_dependencies.motion |= readback.motion || readback.float.motion || readback.path_passes.vector;
     output_dependencies.aov_output = readback.aovs && !scene.render.aovs.is_empty();
     output_dependencies.aovs |= output_dependencies.aov_output;
     output_dependencies.light_groups |= readback.light_groups && !options.light_groups.is_empty();
@@ -195,6 +213,14 @@ fn output_dependencies<'a>(
     output_dependencies.lighting_layers |= readback.path_passes.lighting;
     output_dependencies.variance |= readback.path_passes.variance;
     output_dependencies.denoise_guides |= readback.path_passes.denoise_guides;
+    output_dependencies.lobe_colors |= readback.path_passes.lobe_colors;
+    output_dependencies.material_index |= readback.path_passes.material_index;
+    output_dependencies.sample_count |= readback.path_passes.sample_count;
+    output_dependencies.mist |= readback.path_passes.mist;
+    output_dependencies.ao |= readback.path_passes.ao;
+    output_dependencies.uv |= readback.path_passes.uv;
+    output_dependencies.world_normal |= readback.path_passes.world_normal;
+    output_dependencies.position |= readback.path_passes.position;
     output_dependencies.extra_guides |= readback.path_passes.extra_guides;
     output_dependencies.noisy_image |= readback.float.noisy_image;
     output_dependencies.beauty |= readback.float.noisy_image;

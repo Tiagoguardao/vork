@@ -28,12 +28,6 @@ pub(crate) struct Sealed {
     pub(crate) materials: BTreeSet<usize>,
 }
 
-/// Both enclosure proofs count a light as an emitter only with this power.
-pub(crate) fn powered(shape: &LightShape, energy: Option<f32>, color: Option<[f32; 3]>) -> bool {
-    energy.unwrap_or(shape.default_energy()) > 0.
-        && !color.is_some_and(|rgb| rgb.iter().all(|&value| value <= 0.))
-}
-
 // Bound triangle work, including the edge map, on heavy imported scenes.
 const TRIANGLE_BUDGET: usize = 250_000;
 // Limit placement tests even when every local bounding box misses.
@@ -406,14 +400,14 @@ pub(crate) fn sealed_lights(
 ) -> Sealed {
     let mut emitters: Vec<_> = lights.nodes.iter().copied().filter_map(|id| {
         let node = &nodes[id].node;
-        let NodeKind::Light { shape, radius, size, size_y, energy, color, .. } = &node.kind else {
+        let NodeKind::Light { shape, radius, size, size_y, energy, color, temperature, .. } = &node.kind else {
             return None;
         };
         if nodes[id].dynamic
             || matches!(shape, LightShape::Sun | LightShape::Environment)
             || !node.kind.casts_shadows()
             || (!links.illuminates(id).all && links.illuminates(id).mask == 0)
-            || !powered(shape, *energy, *color)
+            || lights.evaluated_power(id, &node.name, shape, *energy, *color, *temperature).is_ok_and(|rgb| rgb == [0.; 3])
             || animation.absent(samples, id)
             || included.is_some_and(|mask| !mask[id])
             || crate::buffers::node_visibility_mask(nodes, id) & (RAY_DIFFUSE | RAY_SPECULAR) == 0
@@ -529,7 +523,7 @@ fn emitter_radius(shape: &LightShape, radius: f32, size: f32, size_y: Option<f32
     }
 }
 
-fn clears_emitter(center: DVec3, triangle: [DVec3; 3], model: DMat4, radius: f64) -> bool {
+pub(crate) fn clears_emitter(center: DVec3, triangle: [DVec3; 3], model: DMat4, radius: f64) -> bool {
     let [a, b, c] = triangle.map(|point| model.transform_vector3(point - center));
     let lo = a.min(b).min(c);
     let hi = a.max(b).max(c);

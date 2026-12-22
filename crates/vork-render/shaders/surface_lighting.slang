@@ -94,18 +94,37 @@ struct AnalyticRadiance {
 [noinline]
 #endif
 LightConnection surface_light_sample<V:IVariant>(LightValues record,uint identity,float3 world,
-    Layers layers,Closure closure,float3 view,bool hair,uint mask,float2 u,uint index) {
+    Layers layers,Closure closure,float3 view,bool hair,bool backside_response,uint mask,float2 u,uint index) {
     // Previs deliberately uses central quadrature, including the BRDF response:
     // fixing visibility alone leaves four-sample direct-light grain on lit surfaces.
 #ifndef VORK_NO_CENTER_LIGHTING
-    if((frame.integrator.w&REG_INTEGRATOR_PREVIS_CENTER)!=0u) {return emitter_center_li<V>(record,identity,world,index);}
+    if((frame.integrator.w&REG_INTEGRATOR_PREVIS_CENTER)!=0u) {
+        // A single front-hemisphere direction cannot integrate a transmitting sheet.
+        let interior=emitter_two_sided_interior(record,world);
+        if(interior && !backside_response) {
+            // Cosine sampling integrates a constant diffuse field exactly, while
+            // each tap still sees its own visibility, distance and profile.
+            let cosine=sqrt(1.-u.x);
+            let axis=emitter_cone_direction(normalize(layers.base.geometry_normal),1.,1.-cosine,u.y);
+            let distance=emitter_exit_distance(record.position.xyz-world,record.params.y,axis);
+            LightConnection sample={};sample.identity=identity;sample.sample_index=index;
+            if(distance<=0.) return sample;
+            sample.direction=axis;sample.distance=distance;sample.endpoint=world+axis*distance;
+            sample.pdf=cosine/REG_PI;
+            sample.radiance=local_emitter_radiance<V>(record,world,axis,distance,material_words);
+            return sample;
+        }
+    }
+    let center=(frame.integrator.w&REG_INTEGRATOR_PREVIS_CENTER)!=0u && !(record.falloff.y!=0. && record.params.y>0.);
+#else
+    let center=false;
 #endif
     // A rear emitter transmits diffuse light through a thin sheet. Sample its
     // apparent area directly, including for sheets very close to a wide light.
-    let backlit_sheet=V.has_subsurface && closure.geometry_thin_walled && closure.subsurface_weight>0.
+    let backlit_sheet=!center && V.has_subsurface && closure.geometry_thin_walled && closure.subsurface_weight>0.
         && emitter_side(record,world,layers.base.geometry_normal)<0
         && (!V.has_coat || closure.coat_weight<=0. || emitter_side(record,world,closure.geometry_coat_normal)<0);
-    let light_only=backlit_sheet || hair || (mask&REG_RAY_SPECULAR)==0u || emitter_delta(record)
+    let light_only=center || backlit_sheet || hair || (mask&REG_RAY_SPECULAR)==0u || emitter_delta(record)
         || (layers.base.specular_weight==0. && dielectric_ior(layers.base)==1. && layers.base.thin_film_weight==0. && layers.base.base_metalness==0. && closure.coat_weight==0.);
     LightConnection source={};source.identity=identity;source.sample_index=index;
     // One emitter sampling site serves the light-only and the mixture
@@ -115,7 +134,7 @@ LightConnection surface_light_sample<V:IVariant>(LightValues record,uint identit
     if(emitter_half) {
         if(!light_only) u.x*=2.;
         let proposal=emitter_proposal(record,world,backlit_sheet);
-        source=emitter_sample_li<V>(record,identity,world,u,index,proposal);
+        source=emitter_sample_li<V>(record,identity,world,u,index,proposal,center);
         if(light_only || (!source.delta && source.pdf<=0.) || all(source.radiance==float3(0.))) return source;
     }
     let coat=V.has_coat && closure.coat_weight>0.;
@@ -380,7 +399,8 @@ Response analytic_radiance_at<V:IVariant, S:IShadows, let rank_direction:bool>(V
         var guide=float3(0.);
         for(uint cell=0u;cell<cells;cell++) {
             let uv=(float2(cell&1u,cell>>1u)+.5)*.5;
-            let source=local ? emitter_sample_li<V>(record,i,v.world,uv) : emitter_center_li<V>(record,i,v.world);
+            // Directional lights use the central sample at (0,0).
+            let source=emitter_sample_li<V>(record,i,v.world,local ? uv : float2(0.));
             let axis=source.direction;
             let response=layered_direct<V>(l,c,direct_brdf_cached<V>(l.base,view,axis,contribution_mask,prepared_diffuse,specular.metal_compensation,diffuse_albedo,reflection_scale),view,axis,contribution_mask);
             let irradiance=local ? source.radiance/max(source.pdf,1e-30) : float3(1.);
@@ -396,7 +416,11 @@ Response analytic_radiance_at<V:IVariant, S:IShadows, let rank_direction:bool>(V
 #else
     let paired=false;
 #endif
-    let proposals=paired ? 2u : 1u;
+    var proposals=paired ? 2u : 1u;
+#ifndef VORK_NO_CENTER_LIGHTING
+    let finite_quadrature=(frame.integrator.w&REG_INTEGRATOR_PREVIS_CENTER)!=0u && record.falloff.y!=0. && record.params.y>0.;
+    if(finite_quadrature) proposals=4u;
+#endif
     for(uint tap=0u;tap<taps*proposals;tap++) {
         var source_sample=sampled ? covered_sample : site.sample_index;var source_world=sampled ? covered_world : v.world;
         var sample_weight=covered_weight;
@@ -413,8 +437,15 @@ Response analytic_radiance_at<V:IVariant, S:IShadows, let rank_direction:bool>(V
         let source_u=sample_2d(site.pixel,source_sample,S.sample_count(),REG_SAMPLING_STREAM_SECONDARY_EMITTER);
         let rotation=float2(float(pixel_hash(i)&65535u),float(pixel_hash(i^REG_SAMPLE_HASH_MIX)&65535u))/65536.;
         var u=frac(source_u+rotation);
+        #ifndef VORK_NO_CENTER_LIGHTING
+        if(finite_quadrature) {
+            let cell=tap%proposals;
+            u=(float2(cell&1u,cell>>1u)+u)*.5;
+            sample_weight*=.25;
+        } else
+#endif
         if(paired) {u.x=.5*(u.x+float(tap&1u));sample_weight*=.5;}
-        let source=surface_light_sample<V>(record,i,source_world,l,c,view,is_hair,contribution_mask,u,source_sample);
+        let source=surface_light_sample<V>(record,i,source_world,l,c,view,is_hair,sheet_connection || thin || spatial || is_hair,contribution_mask,u,source_sample);
         if ((!source.delta && source.pdf<=0.) || all(source.radiance==float3(0.))) {continue;}
         let axis=source.direction;
         let weight=light_weight*sample_weight*source.radiance/select(source.delta,1.,source.pdf);

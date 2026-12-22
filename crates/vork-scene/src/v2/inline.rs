@@ -51,7 +51,7 @@ fn edges(kind: &str) -> &'static [(&'static str, &'static str, bool)] {
             ("buffers.*","buffers",false),("programs.*","programs",false)],
         "node" => &[("children.*","node",false),("animation.*","layer",false),("geometry","geometry",true),("materials.*","materials",true),("nodes.*.materials.*","materials",true),
             ("instances.count","buffers",true),("instances.ids","buffers",true),("instances.attributes.*","buffers",true),
-            ("skin.inverse_bind_matrices","buffers",true),("image","images",true),
+            ("skin.inverse_bind_matrices","buffers",true),("image","images",true),("face_image","images",true),
             ("content.*.fill.material","materials",true),("content.*.stroke.material","materials",true),("fill.material","materials",true),("stroke.material","materials",true),("medium","materials",true),("material","materials",true),("composition","composition",false)],
         "composition" => &[("view","materials",true),("compositor.*","composite",false)],
         "geometry" => &[("status.buffer","buffers",true),("ids","buffers",true),("count","buffers",true),("indices","buffers",true),("curve_vertex_counts","buffers",true),("widths","buffers",true),
@@ -245,6 +245,32 @@ mod tests {
         let first: serde_json::Value = serde_json::from_str(r#"{"z":{"b":1,"a":2},"a":[3,2]}"#).unwrap();
         let second: serde_json::Value = serde_json::from_str(r#"{"a":[3,2],"z":{"a":2,"b":1}}"#).unwrap();
         assert_eq!(super::content_name(&first), super::content_name(&second));
+    }
+
+    #[test]
+    fn rectangle_face_and_angular_images_resolve_independently() {
+        let mut input = serde_json::json!({"version":2,"nodes":[
+            {"type":"light","shape":"rectangle","face_image":{"file":"flag.png"},"image":{"file":"studio.ies"}},{"type":"camera","name":"camera"}]});
+        let scene = Scene::from_json(&serde_json::to_vec(&input).unwrap()).unwrap();
+        let value = scene.content_json().unwrap();
+        let light = &value["nodes"][0];
+        for (field,file) in [("image","studio.ies"),("face_image","flag.png")] {
+            let name = light[field].as_str().unwrap();
+            assert_eq!(scene.images[name].file.as_deref(),Some(file));
+        }
+        let mut render_image = input.clone();
+        render_image["nodes"][0]["face_image"] = serde_json::json!({"render":{"camera":"camera"}});
+        let error = Scene::from_json(&serde_json::to_vec(&render_image).unwrap()).err().unwrap();
+        assert!(format!("{error:#}").contains("requires a still image file"));
+        render_image["nodes"][0]["face_image"] = serde_json::json!({"file":"softbox-50%.png"});
+        Scene::from_json(&serde_json::to_vec(&render_image).unwrap()).unwrap();
+        for file in ["footage.mp4", "frame-%04d.png", "angular.IES"] {
+            render_image["nodes"][0]["face_image"] = serde_json::json!({"file":file});
+            let error = Scene::from_json(&serde_json::to_vec(&render_image).unwrap()).err().unwrap();
+            assert!(format!("{error:#}").contains("requires a still image file"));
+        }
+        input["nodes"][0]["shape"] = "ellipse".into();
+        assert!(Scene::from_json(&serde_json::to_vec(&input).unwrap()).is_err());
     }
 
     #[test]

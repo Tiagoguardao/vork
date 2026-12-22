@@ -59,7 +59,7 @@ pub(crate) fn mask(name: &str) -> u128 {
 pub(crate) fn path_detail(name: &str) -> bool {
     name.starts_with("queue round ") || name.starts_with("pack round ")
         || name.starts_with("profile stage ") || name.starts_with("after stage ")
-        || matches!(name, "queue tail" | "check terminations")
+        || matches!(name, "queue tail" | "check terminations" | "position visibility")
 }
 
 pub(crate) struct ExposureSpans {

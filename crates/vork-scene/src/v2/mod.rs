@@ -23,6 +23,7 @@ pub use resources::ResourceRead;
 mod image_plan;
 pub mod light;
 pub mod material;
+pub mod material_graph;
 mod sim_callback;
 mod sim_receipt;
 pub use sim_receipt::{ReceiptContract, ReceiptDiagnostic, SimReceipt};

@@ -663,19 +663,20 @@ impl Graph {
     }
 }
 
-/// Buffers cleared before a direct-accumulating path batch begins.
-pub(crate) struct DirectClear {
+/// Buffers that need an explicit clear before the first camera sample.
+pub(crate) struct FilmClear {
     pub(crate) guides: Option<wgpu::Buffer>,
     pub(crate) aovs: Option<wgpu::Buffer>,
 }
 
 /// Shared readback buffer and view-level probe state for streaming path wavefronts.
 pub(crate) struct PathFeedback {
+    pub(crate) position_only: bool,
     pub(crate) probe: SharedPathProbe,
     pool_address: u64,
     sample_batch: usize,
     direct_accumulate: bool,
-    direct_clear: Option<DirectClear>,
+    film_clear: Option<FilmClear>,
     state_buffer: Option<wgpu::Buffer>,
     readback: std::sync::Mutex<wgpu::Buffer>,
 }
@@ -774,17 +775,17 @@ impl TestPathLaunches {
 impl PathFeedback {
     pub(crate) fn new(device: &wgpu::Device, state_buffer: Option<wgpu::Buffer>, pool_address: u64, sample_batch: usize, probe: SharedPathProbe) -> Self {
         let readback = Self::timing_readback(device, if cfg!(test) { 64 } else { 16 });
-        Self { probe, pool_address, sample_batch, direct_accumulate: false, direct_clear: None, state_buffer, readback: std::sync::Mutex::new(readback) }
+        Self { position_only: false, probe, pool_address, sample_batch, direct_accumulate: false, film_clear: None, state_buffer, readback: std::sync::Mutex::new(readback) }
     }
 
-    pub(crate) fn with_direct(mut self, direct_accumulate: bool, direct_clear: Option<DirectClear>) -> Self {
+    pub(crate) fn with_film(mut self, direct_accumulate: bool, film_clear: Option<FilmClear>) -> Self {
         self.direct_accumulate = direct_accumulate;
-        self.direct_clear = direct_clear;
+        self.film_clear = film_clear;
         self
     }
 
-    fn clear_direct_buffers(&self, encoder: &mut wgpu::CommandEncoder, f: &crate::view::ViewState) {
-        let Some(clear) = &self.direct_clear else { return };
+    fn clear_film_buffers(&self, encoder: &mut wgpu::CommandEncoder, f: &crate::view::ViewState) {
+        let Some(clear) = &self.film_clear else { return };
         if f.nominal_sample { return; }
         if !f.nominal_sample && f.sample_index == 0 {
             if let Some(guides) = &clear.guides {
@@ -1742,9 +1743,13 @@ impl Step {
         let feedback = work.feedback.as_ref()?;
         (feedback.direct_accumulate && feedback.sample_batch > 1).then_some(feedback.sample_batch)
     }
+    pub(crate) fn is_position_transport(&self) -> bool {
+        matches!(&self.work, Work::Compute(work) if work.feedback.as_ref().is_some_and(|f| f.position_only))
+    }
     pub(crate) fn has_path_work(&self, sample: usize, nominal: bool) -> bool {
         let Work::Compute(work) = &self.work else { return true };
         let Some(feedback) = &work.feedback else { return true };
+        if feedback.position_only { return sample == 0 && !nominal; }
         nominal || work.stream.is_none() || feedback.direct_accumulate || sample % feedback.sample_batch == 0
     }
     pub(crate) fn needs_interop(&self)->bool {
@@ -1793,6 +1798,11 @@ pub(crate) struct Recorder {
     path_pilot: Option<AdaptiveCheckpoints>,
 }
 impl Recorder {
+    pub(crate) fn prepend_steps(&mut self, prefix: Self) {
+        debug_assert!(prefix.path_pilot.is_none());
+        self.steps.splice(..0, prefix.steps);
+    }
+
     pub(crate) fn compute(
         &mut self,
         pass: Pass,
@@ -2328,7 +2338,7 @@ pub(crate) fn encode_view(
                         }
                         feedback.probe.0.lock().unwrap().observe_photon_drain(drained_iter);
                     }
-                    feedback.clear_direct_buffers(encoder, f);
+                    feedback.clear_film_buffers(encoder, f);
                     // The light map lives across all windows of this logical batch.
                     let window = stream.film.as_ref().map_or(stream.pixel_count, |film| film.pixels);
                     for (index, pixels) in film_windows(stream.pixel_count, window) {

@@ -7,7 +7,7 @@ use std::{
     fs,
     io::{self, Read},
     path::Path,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use vork_render::disk_cache::{
     configured_budget, disk_cache_enabled, downloaded_seed_files, has_complete_seed_pair,
@@ -284,6 +284,25 @@ fn fetch(key: &str, dir: &Path) -> Result<Option<SeedAsset>> {
     fetch_cloud(&root, build, key, dir)
 }
 
+// Approximate the cost of compiling locally on M4 and L4 respectively.
+// Share this ceiling across discovery and transfer, even through redirects.
+// A silent peer should give up much sooner than a slow, productive one.
+const DOWNLOAD_BUDGET: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 55 } else { 150 });
+const IDLE_TIMEOUT: Duration = Duration::from_secs(12);
+
+#[cfg(target_os = "linux")]
+pub(crate) const PROBE_BUDGET: Duration = DOWNLOAD_BUDGET.saturating_add(Duration::from_secs(60));
+
+fn asset_agent(remaining: Duration, idle: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_resolve(Some(idle))
+        .timeout_connect(Some(idle))
+        .timeout_per_read(Some(idle))
+        .timeout_global(Some(remaining))
+        .build()
+        .into()
+}
+
 fn fetch_cloud(root: &str, build: &str, key: &str, dir: &Path) -> Result<Option<SeedAsset>> {
     if !disk_cache_enabled() || has_complete_seed_pair(dir, key) {
         return Ok(None);
@@ -304,7 +323,8 @@ fn fetch_cloud(root: &str, build: &str, key: &str, dir: &Path) -> Result<Option<
     let platform = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
     let identity = format!("{version}/{platform}/{arch}/{build}/{key}");
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let start = Instant::now();
+    let deadline = start + IDLE_TIMEOUT;
     let download = |name: &str| {
         let remaining = deadline.checked_duration_since(std::time::Instant::now())
             .context("native cache manifest timeout")?;
@@ -345,10 +365,10 @@ fn fetch_cloud(root: &str, build: &str, key: &str, dir: &Path) -> Result<Option<
     ensure!(row.name == format!("vork-native-{}.tar.gz", row.sha256), "invalid native asset name");
     ensure!(row.archive.size > 0 && row.archive.size <= SEED_DOWNLOAD_LIMIT, "invalid native cache size");
     let asset = SeedAsset { name: row.name, sha256: row.sha256 };
-    Ok(fetch_asset(&asset, key, dir, root, row.archive)?.then_some(asset))
+    Ok(fetch_asset(&asset, key, dir, root, row.archive, start + DOWNLOAD_BUDGET)?.then_some(asset))
 }
 
-fn fetch_asset(asset: &SeedAsset, key: &str, dir: &Path, base: &str, archive: ArchiveSize) -> Result<bool> {
+fn fetch_asset(asset: &SeedAsset, key: &str, dir: &Path, base: &str, archive: ArchiveSize, deadline: Instant) -> Result<bool> {
     // Queue only callers sharing this destination. Publication can replace the
     // entire seed directory, so keep the transfer lock beside it.
     let _lock = super::setup_component::lock_install(dir)?;
@@ -365,11 +385,9 @@ fn fetch_asset(asset: &SeedAsset, key: &str, dir: &Path, base: &str, archive: Ar
     {
         anyhow::bail!("{OVER_BUDGET}");
     }
-    let agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(2)))
-        .timeout_global(Some(Duration::from_secs(12)))
-        .build()
-        .into();
+    let remaining = deadline.checked_duration_since(Instant::now())
+        .context("native cache download timed out before transfer")?;
+    let agent = asset_agent(remaining, IDLE_TIMEOUT);
     let bytes = super::setup_component::download(&agent, base, &asset.name, archive.size)
         .map_err(|error| anyhow::anyhow!("release download failed: {error:#}"))?;
     ensure!(bytes.len() as u64 == archive.size, "native cache size mismatch");
@@ -617,7 +635,7 @@ mod tests {
             if step == "changed" {
                 asset.sha256 = "b".repeat(64);
             }
-            let result = fetch_asset(&asset, KEY, &dir, &base, ArchiveSize { size, expanded_size: None });
+            let result = fetch_asset(&asset, KEY, &dir, &base, ArchiveSize { size, expanded_size: None }, Instant::now() + DOWNLOAD_BUDGET);
             match step.as_str() {
                 "learn" | "repeat" => assert_eq!(result.unwrap_err().to_string(), OVER_BUDGET),
                 "changed" => assert!(result.unwrap_err().to_string().contains("download failed")),
@@ -762,12 +780,49 @@ mod tests {
             name: "missing.tar.gz".into(),
             sha256: "0".repeat(64),
         };
-        let error = fetch_asset(&asset, "key", &dir, base.as_str(), ArchiveSize { size: 1024, expanded_size: None }).unwrap_err();
+        let error = fetch_asset(&asset, "key", &dir, base.as_str(), ArchiveSize { size: 1024, expanded_size: None }, Instant::now() + DOWNLOAD_BUDGET).unwrap_err();
         let diagnostic = error.to_string();
         assert!(diagnostic.contains(&asset.name), "{diagnostic}");
         let cause = fs::File::open(tmp.path().join(&asset.name)).unwrap_err();
         assert!(diagnostic.contains(&cause.to_string()), "{diagnostic}");
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn download_allows_progress_but_bounds_silence_and_trickles() -> Result<()> {
+        use std::{io::BufRead, net::TcpListener, thread};
+
+        let ms = Duration::from_millis;
+        for (total, idle, interval, succeeds) in [
+            (3000, 300, 60, true), // body takes longer than one idle period
+            (3000, 100, 300, false),
+            (300, 1000, 60, false),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0))?;
+            let base = format!("http://{}", listener.local_addr()?);
+            let server = thread::spawn(move || -> io::Result<()> {
+                let (mut socket, _) = listener.accept()?;
+                for line in io::BufReader::new(&socket).lines() {
+                    if line?.is_empty() { break; }
+                }
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")?;
+                for _ in 0..10 {
+                    thread::sleep(ms(interval));
+                    if socket.write_all(b"x").is_err() { break; }
+                }
+                Ok(())
+            });
+            let agent = asset_agent(ms(total), ms(idle));
+            let result = super::super::setup_component::download(&agent, &base, "archive", 10);
+            server.join().unwrap()?;
+            if succeeds {
+                assert_eq!(result?, b"xxxxxxxxxx");
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("timeout") || error.contains("timed out"), "{error}");
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -792,7 +847,7 @@ mod tests {
             });
             let fetch = || {
                 start.wait();
-                fetch_asset(&asset, KEY, &dir, &base, ArchiveSize { size: archive_size.size, expanded_size: None })
+                fetch_asset(&asset, KEY, &dir, &base, ArchiveSize { size: archive_size.size, expanded_size: None }, Instant::now() + DOWNLOAD_BUDGET)
             };
             let first = scope.spawn(fetch);
             let second = fetch();
@@ -813,7 +868,7 @@ mod tests {
         for file in &files {
             fs::write(dir.join(file), &existing).unwrap();
         }
-        assert!(!fetch_asset(&asset, KEY, &dir, &base, archive_size).unwrap());
+        assert!(!fetch_asset(&asset, KEY, &dir, &base, archive_size, Instant::now() + DOWNLOAD_BUDGET).unwrap());
         for file in files {
             assert_eq!(fs::read(dir.join(file)).unwrap(), existing);
         }

@@ -87,7 +87,7 @@ void medium_film_sample(uint2 pixel,float2 size,inout float2 u,float3 eye,float2
 #endif
 // Calibrated nominal controls describe the surface at the pixel centre.
 struct PathCameraSampleRay {float3 origin;float3 direction;float3 observer;float minimum;float maximum;float3 weight;float film_measure;};
-bool path_camera_ray(uint2 pixel,PathSampler sampler,out PathCameraSampleRay result,bool fog_guide=false) {
+bool path_camera_ray(uint2 pixel,PathSampler sampler,out PathCameraSampleRay result,bool fog_guide=false,bool centre_film=false) {
     result={};
     uint width,height;path_output.GetDimensions(width,height);
     // This pixel's own pixel and lens point. The shared projection carries one
@@ -110,10 +110,10 @@ bool path_camera_ray(uint2 pixel,PathSampler sampler,out PathCameraSampleRay res
 #ifdef VORK_MEDIUM_FILM_GUIDE
     fog_guide=true;
 #endif
-    if(!centre_control && fog_guide && path_settings.clamp.x<=0. && (frame.camera_program.z&2u)==0u && !catcher_enabled)
+    if(!centre_control && !centre_film && fog_guide && path_settings.clamp.x<=0. && (frame.camera_program.z&2u)==0u && !catcher_enabled)
         medium_film_sample(pixel,float2(width,height),film,eye,focus,sampler,film_measure);
 #endif
-    let film_offset=centre_control ? float2(0.) : float2(path_filter_offset(film.x),path_filter_offset(film.y));
+    let film_offset=(centre_control || centre_film) ? float2(0.) : float2(path_filter_offset(film.x),path_filter_offset(film.y));
     let film_pixel=float2(pixel)+.5+film_offset;
     let ndc=film_pixel/float2(width,height)*float2(2.,-2.)+float2(-1.,1.)+shared.xy-focus;
     // Environment programs observe the actual aperture/view-plane origin.

@@ -847,6 +847,10 @@ impl Store {
         }
     }
 
+    pub(crate) fn setup_cache_path(&self, device: &wgpu::Device, adapter: &wgpu::AdapterInfo) -> Option<PathBuf> {
+        Some(self.seed_paths(device_identity(adapter), &backend_key(device)?, PipelineFamily::General).0)
+    }
+
     fn seed_paths(
         &self,
         adapter: blake3::Hash,

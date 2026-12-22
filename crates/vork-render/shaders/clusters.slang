@@ -66,7 +66,11 @@ void cull(uint3 id : SV_DispatchThreadID) {
                         // frustum AABB. Signed cone-side distance is a lower
                         // bound even behind the apex; the apex plane rejects
                         // the remaining fully backwards spheres.
-                        let cluster_radius=length(half_extent);
+                        // A finite spot can emit from anywhere within its radius.
+                        // Expanding the tile bound also retains the whole interior
+                        // of an explicitly two-sided sphere behind the apex.
+                        let source_radius=l.falloff.y>0. ? l.params.y : 0.;
+                        let cluster_radius=length(half_extent)+source_radius;
                         let cosine=l.direction.w;
                         let sine=sqrt(max(1.-cosine*cosine,0.));
                         let radial=length(offset-direction*axial);

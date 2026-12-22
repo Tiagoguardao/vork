@@ -15,6 +15,7 @@ Windows x64 needs Visual Studio Build Tools (Desktop development with C++), LLVM
 
 Linux builds can set VORK_SHADER_TARGETS=spirv to skip Metal. For GPU and binary
 installation requirements see vork help limits. Linux/Windows video output and
-fallback decoding use FFmpeg on PATH. Inputs also need ffprobe. Native Mac H.264
+audio muxing use FFmpeg on PATH. The macOS and Linux packages include FFmpeg and ffprobe
+for input. Other builds need both on PATH for footage. Native Mac H.264
 uses VideoToolbox. On Windows set VORK_OIDN to the installed bin/OpenImageDenoise.dll
 for denoising. To enable GPU tests in PowerShell set $env:VORK_GPU_TESTS = "1".

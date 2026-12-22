@@ -301,6 +301,7 @@ RgbClosure path_closure<V:IVariant,P:IProgram,let separate_table:bool=false,let 
 // Compact non-hair surface point for scatter_surface and its NEE/origin helpers,
 // avoiding carrying the 193-word HitSurface across lighting and continuation.
 struct ScatterPoint {
+    float2 uv;
     uint object;
     float3 world;
     float3 face;

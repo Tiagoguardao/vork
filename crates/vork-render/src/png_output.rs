@@ -1,5 +1,5 @@
 use crate::{FrameOutput, FrameReadback, ReadbackOutputs};
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 
 use std::{
@@ -64,8 +64,19 @@ pub enum Output {
     Color,
     Depth,
     ObjectIndex,
+    Normal,
+    Position,
     ViewNormal,
     Motion,
+    Vector,
+    Uv,
+    Ao,
+    MaterialIndex,
+    SampleCount,
+    Mist,
+    DiffuseColor,
+    GlossyColor,
+    TransmissionColor,
     Camera,
 }
 impl std::str::FromStr for Output {
@@ -100,6 +111,17 @@ impl std::str::FromStr for Output {
             "volume_indirect" => return Ok(Self::VolumeIndirect),
             "emission" => return Ok(Self::Emission),
             "environment" => return Ok(Self::Environment),
+            "normal" => return Ok(Self::Normal),
+            "diffuse_color" => return Ok(Self::DiffuseColor),
+            "glossy_color" => return Ok(Self::GlossyColor),
+            "transmission_color" => return Ok(Self::TransmissionColor),
+            "material_index" => return Ok(Self::MaterialIndex),
+            "sample_count" => return Ok(Self::SampleCount),
+            "mist" => return Ok(Self::Mist),
+            "ao" => return Ok(Self::Ao),
+            "uv" => return Ok(Self::Uv),
+            "vector" => return Ok(Self::Vector),
+            "position" => return Ok(Self::Position),
             "variance" => return Ok(Self::Variance),
             "denoising_albedo" => return Ok(Self::DenoisingAlbedo),
             "denoising_normal" => return Ok(Self::DenoisingNormal),
@@ -153,6 +175,8 @@ impl Output {
             Self::VolumeIndirect => "volume_indirect".into(),
             Self::Emission => "emission".into(),
             Self::Environment => "environment".into(),
+            Self::Normal => "normal".into(),
+            Self::Position => "position".into(),
             Self::Variance => "variance".into(),
             Self::DenoisingAlbedo => "denoising_albedo".into(),
             Self::DenoisingNormal => "denoising_normal".into(),
@@ -171,6 +195,15 @@ impl Output {
             Self::ObjectIndex => "object_index".into(),
             Self::ViewNormal => "view_normal".into(),
             Self::Motion => "motion".into(),
+            Self::Vector => "vector".into(),
+            Self::Uv => "uv".into(),
+            Self::Ao => "ao".into(),
+            Self::MaterialIndex => "material_index".into(),
+            Self::SampleCount => "sample_count".into(),
+            Self::Mist => "mist".into(),
+            Self::DiffuseColor => "diffuse_color".into(),
+            Self::GlossyColor => "glossy_color".into(),
+            Self::TransmissionColor => "transmission_color".into(),
             Self::Camera => "camera".into(),
             Self::Aov(name) if name == "shadow_catcher" => "shadow_catcher".into(),
             Self::Aov(name) => format!("aov:{name}").into(),
@@ -196,6 +229,14 @@ impl Output {
                 | Self::Environment
         )
     }
+    fn factor_index(&self) -> Option<usize> {
+        match self {
+            Self::DiffuseColor | Self::DiffuseDirect | Self::DiffuseIndirect => Some(0),
+            Self::GlossyColor | Self::GlossyDirect | Self::GlossyIndirect => Some(1),
+            Self::TransmissionColor | Self::TransmissionDirect | Self::TransmissionIndirect => Some(2),
+            _ => None,
+        }
+    }
     pub fn is_denoise_guide(&self) -> bool {
         matches!(self, Self::DenoisingAlbedo | Self::DenoisingNormal)
     }
@@ -212,8 +253,24 @@ impl Output {
                 | Self::MaskHair
         )
     }
+    pub(crate) fn optional_layer(&self) -> Option<&'static str> {
+        match self {
+            Self::Normal => Some("Normal"),
+            Self::Position => Some("Position"),
+            Self::Vector => Some("Vector"),
+            Self::Uv => Some("UV"),
+            Self::Ao => Some("AO"),
+            Self::MaterialIndex => Some("material_index"),
+            Self::SampleCount => Some("sample_count"),
+            Self::Mist => Some("Mist"),
+            Self::DiffuseColor => Some("diffuse_color"),
+            Self::GlossyColor => Some("glossy_color"),
+            Self::TransmissionColor => Some("transmission_color"),
+            _ => None,
+        }
+    }
     pub fn is_path_pass(&self) -> bool {
-        self.is_lighting_layer() || matches!(self, Self::Variance) || self.is_denoise_guide() || self.is_extra_guide()
+        self.is_lighting_layer() || self.factor_index().is_some() || matches!(self, Self::Normal | Self::Position | Self::Vector | Self::Uv | Self::Ao | Self::MaterialIndex | Self::Mist | Self::SampleCount | Self::Variance) || self.is_denoise_guide() || self.is_extra_guide()
     }
     pub fn crypto_type(&self) -> Option<crate::CryptoType> {
         match self {
@@ -295,6 +352,15 @@ impl Outputs {
             lighting: float && self.0.iter().any(Output::is_lighting_layer),
             variance: float && self.has(Output::Variance),
             denoise_guides: float && self.0.iter().any(Output::is_denoise_guide),
+            world_normal: float && self.has(Output::Normal),
+            lobe_colors: float && self.0.iter().any(|output| output.factor_index().is_some()),
+            material_index: float && self.has(Output::MaterialIndex),
+            sample_count: float && self.has(Output::SampleCount),
+            mist: float && self.has(Output::Mist),
+            ao: float && self.has(Output::Ao),
+            uv: float && self.has(Output::Uv),
+            vector: float && self.has(Output::Vector),
+            position: float && self.has(Output::Position),
             extra_guides: float && self.0.iter().any(Output::is_extra_guide),
         };
         ReadbackOutputs {
@@ -304,7 +370,7 @@ impl Outputs {
             path_passes,
             color: color && png_depth == PngDepth::Eight,
             color16: color && png_depth == PngDepth::Sixteen,
-            depth_ids: (packed && self.has(Output::Depth)) || self.has(Output::ObjectIndex),
+            depth_ids: (packed && self.has(Output::Depth)) || self.has(Output::ObjectIndex) || self.has(Output::MaterialIndex),
             normals: packed && self.has(Output::ViewNormal),
             motion: packed && self.has(Output::Motion),
             float: crate::FloatOutputs {
@@ -734,6 +800,20 @@ fn encode_exr_clock(w: u32, h: u32, p: &FrameOutput, outputs: &Outputs, codec: c
             ),
             Output::ObjectIndex => ("object_index".into(), vec![("X", p.ids.iter().map(|v| *v as f32).collect())]),
             Output::ViewNormal => ("view_normal".into(), float_channels(["X", "Y", "Z"], &p.normals_f32)?),
+            Output::DiffuseColor | Output::GlossyColor | Output::TransmissionColor => {
+                let factors = p.lobe_colors.as_ref().context("missing light pass colour factors")?;
+                let mut channels: [Vec<f32>; 3] = std::array::from_fn(|_| Vec::with_capacity(count));
+                for &rgb in &factors[output.factor_index().unwrap()] {
+                    for (channel, value) in channels.iter_mut().zip(color.store(rgb)) { channel.push(value); }
+                }
+                (output.token(), ["R","G","B"].into_iter().zip(channels).collect())
+            }
+            Output::MaterialIndex => ("material_index".into(), vec![("X", p.material_index.as_ref().context("material index readback missing")?.clone())]),
+            Output::SampleCount => ("sample_count".into(), vec![("X", p.sample_count.as_ref().context("sample count readback missing")?.clone())]),
+            Output::Mist => ("Mist".into(), vec![("Z", p.mist.as_ref().context("mist readback missing")?.clone())]),
+            Output::Ao => ("AO".into(), float_channels(["R", "G", "B"], &p.ao)?),
+            Output::Uv => ("UV".into(), float_channels(["U", "V", "A"], &p.uv)?),
+            Output::Vector => ("Vector".into(), float_channels(["X", "Y", "Z", "W"], &p.vector)?),
             Output::Motion => ("motion".into(), float_channels(["X", "Y"], &p.motion_f32)?),
             Output::Camera => continue,
             Output::Aov(name) => {
@@ -769,16 +849,27 @@ fn encode_exr_clock(w: u32, h: u32, p: &FrameOutput, outputs: &Outputs, codec: c
             | Output::Environment => {
                 let layers = p.lighting_layers.as_ref().ok_or_else(|| anyhow!("missing {}", output.token()))?;
                 let mut channels: [Vec<f32>; 3] = std::array::from_fn(|_| Vec::with_capacity(count));
-                let mut push_sum = |a: &[[f32; 3]], b: Option<&[[f32; 3]]>| {
+                let mut push_sum = |a: &[[f32; 3]], b: Option<&[[f32; 3]]>| -> anyhow::Result<()> {
                     for i in 0..a.len() {
                         let rgb = match b {
                             Some(b) => [a[i][0] + b[i][0], a[i][1] + b[i][1], a[i][2] + b[i][2]],
                             None => a[i],
                         };
-                        for (channel, value) in channels.iter_mut().zip(color.store(rgb)) {
+                        let mut stored = color.store(rgb);
+                        if let Some(index) = output.factor_index() {
+                            let factors = p.lobe_colors.as_ref().context("missing light pass colour factors")?;
+                            let factor = color.store(factors[index][i]);
+                            for c in 0..3 {
+                                if factor[c] == 0. && stored[c] == 0. { continue; }
+                                stored[c] /= factor[c];
+                                anyhow::ensure!(stored[c].is_finite(), "{} has undefined colour division at pixel {i}, component {c}", output.token());
+                            }
+                        }
+                        for (channel, value) in channels.iter_mut().zip(stored) {
                             channel.push(value);
                         }
                     }
+                    Ok(())
                 };
                 match output {
                     Output::Diffuse => push_sum(&layers.diffuse_direct, Some(&layers.diffuse_indirect)),
@@ -796,13 +887,15 @@ fn encode_exr_clock(w: u32, h: u32, p: &FrameOutput, outputs: &Outputs, codec: c
                     Output::Emission => push_sum(&layers.emission, None),
                     Output::Environment => push_sum(&layers.environment, None),
                     _ => unreachable!(),
-                }
+                }?;
                 (output.token(), ["R", "G", "B"].into_iter().zip(channels).collect())
             },
             Output::Variance => {
                 let pixels = p.variance.as_ref().ok_or_else(|| anyhow!("missing variance"))?;
                 ("variance".into(), float_channels(["R", "G", "B"], &Some(pixels.clone()))?)
             },
+            Output::Normal => (output.optional_layer().unwrap().into(), float_channels(["X", "Y", "Z"], &p.world_normal)?),
+            Output::Position => (output.optional_layer().unwrap().into(), float_channels(["X", "Y", "Z"], &p.position)?),
             Output::DenoisingAlbedo => {
                 let pixels = p.denoising_albedo.as_ref().ok_or_else(|| anyhow!("missing denoising_albedo"))?;
                 ("denoising_albedo".into(), float_channels(["R", "G", "B"], &Some(pixels.clone()))?)
@@ -1190,23 +1283,23 @@ impl FrameOutputWriter {
                             } else {
                                 outputs.0.iter().map(|o| Outputs(vec![o.clone()])).collect()
                             };
-                            for (i, outputs) in groups.into_iter().enumerate() {
-                                let order = (frame - first_frame) * plane_count + i;
-                                match &pixels {
-                                    Ok(pixels) => queue(Job::Plane {
-                                        order,
-                                        frame,
-                                        outputs,
-                                        exr,
-                                        pixels: pixels.clone(),
-                                        lease: lease.clone(),
-                                    }),
-                                    Err(error) => done.send((
-                                        order,
-                                        frame,
-                                        Err(anyhow!(error.to_string())),
-                                        lease.clone(),
-                                    ))?,
+                            match pixels {
+                                Ok(pixels) => {
+                                    for (i, outputs) in groups.into_iter().enumerate() {
+                                        queue(Job::Plane {
+                                            order: (frame - first_frame) * plane_count + i,
+                                            frame, outputs, exr, pixels: pixels.clone(), lease: lease.clone(),
+                                        });
+                                    }
+                                }
+                                Err(error) => {
+                                    // All planes publish atomically. Carry the original error on
+                                    // the first and account for the remaining orders without files.
+                                    let mut failure = Some(error);
+                                    for i in 0..groups.len() {
+                                        let order = (frame - first_frame) * plane_count + i;
+                                        done.send((order, frame, failure.take().map_or(Ok(Vec::new()), Err), lease.clone()))?;
+                                    }
                                 }
                             }
                         }

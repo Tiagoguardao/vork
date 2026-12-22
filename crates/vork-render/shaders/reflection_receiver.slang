@@ -72,67 +72,52 @@ struct ReflectionSlots {
     ReflectionCamera camera;
     uint world_class;
     bool merged;
-    uint first_word;
-    uint last_word;
-    // The dispatch's sample range [begin, end) inside the first and last mask
-    // words: a phase may start or stop part way through a 32-sample word.
-    uint begin;
-    uint end;
+    // Each power-of-two batch divides a mask word. Spatial gather also
+    // fits in one word, so a slot needs only one coverage read per batch.
+    uint prior;
+    uint mask;
     bool baseline_pending;
     __init(StructuredBuffer<uint> slots,uint2 size,int2 selected,Frame frame,uint world_class,uint begin=0u,uint end=0xffffffffu,bool merged=true,uint packet_pixels=0u,uint first_pixel=0u) {
         this.merged=merged;
-        this.begin=begin;this.end=min(end==0xffffffffu ? frame.sampling.w : end,frame.sampling.w);
-        first_word=begin/32u;last_word=(this.end+31u)/32u;
+        word=begin/32u;
+        prior=(1u<<(begin%32u))-1u;
+        mask=~prior & (0xffffffffu>>((32u-min(end,frame.sampling.w))%32u));
         this.layout=SlotLayout(size.x*size.y,frame.sampling.w,packet_pixels,first_pixel);
         this.pixel=uint(selected.y)*size.x+uint(selected.x);this.selected=selected;this.size=size;this.world_class=world_class;
         // Only opaque single-sample views omit the slot buffer. Transparent
         // views retain all merged receivers even with a single camera sample.
         dense=0u;pool=0u;slot_limit=1u;
-        if (merged) {pool=slots[layout.head(pixel)];slot_limit=REG_VISIBILITY_SLOTS+layout.pool_size(slots);}at=0u;word=layout.masks;bits=0u;
+        if (merged) {pool=slots[layout.head(pixel)];slot_limit=REG_VISIBILITY_SLOTS+layout.pool_size(slots);}at=0u;bits=0u;
         site=(ReflectionSite)0;distance=0.;camera=ReflectionCamera(frame);baseline_pending=false;
     }
     [mutating] bool consume_baseline() {let due=baseline_pending;baseline_pending=false;return due;}
-    // The samples of mask word `w` inside [begin, end).
-    uint sample_range_mask(uint w) {
-        var mask=0xffffffffu;
-        if (w==first_word && begin%32u!=0u) {mask&=~((1u<<(begin%32u))-1u);}
-        if (w==last_word-1u && end%32u!=0u) {mask&=(1u<<(end%32u))-1u;}
-        return mask;
-    }
     [mutating] bool next(StructuredBuffer<uint> slots,StructuredBuffer<uint> records[REG_VISIBILITY_REFLECTION_WORDS],StructuredBuffer<uint> sampling,Frame frame,out ReflectionSite receiver,out uint index) {
         receiver=(ReflectionSite)0;index=0u;
-        for(uint scanned=0u;;scanned++) {
-            for(uint masks=0u;;masks++) {
-            if (bits!=0u) {
-                let sample=(word-1u)*32u+firstbitlow(bits);bits&=bits-1u;
-                let at=frame.sampling.z+sample*2u;
-                let offset=asfloat(uint2(sampling[at],sampling[at+1u]))*float2(-1.,1.);
-                receiver=site;receiver.position=frame.eye.xyz+camera.point(float2(selected)+.5+offset,size,site.geometric,distance);
-                receiver.error=screen_world_error(receiver.position,frame);
-                index=uint(frame.temporal.x)*frame.sampling.w+sample;return true;
+        // Find a covered receiver only when the previous slot is exhausted.
+        // Finish the scan before loading the full BSDF or emitting a sample.
+        if (bits==0u) {
+            uint base;
+            float2 payload;
+            uint coverage;
+            for(uint scanned=0u;;scanned++) {
+                if(dense>=(merged ? REG_VISIBILITY_SLOTS : 1u) && pool==0u) return false;
+                if(loop_exhausted(scanned,slot_limit,REG_LOOP_SITE_REFLECTION_SLOT_SCAN)) return false;
+                if (dense<(merged ? REG_VISIBILITY_SLOTS : 1u)) {
+                    at=layout.dense(pixel,dense++);
+                    if (merged && slots[at]==0u) {dense=REG_VISIBILITY_SLOTS;continue;}
+                } else if (pool!=0u) {
+                    if(loop_invalid_index(pool-1u,slot_limit-REG_VISIBILITY_SLOTS,REG_LOOP_SITE_REFLECTION_SLOT_SCAN)) return false;
+                    let entry=layout.entry(pool-1u);at=entry+1u;pool=slots[entry];
+                } else {return false;}
+                // Reject uncovered slots before loading their BSDF and prior masks.
+                coverage=1u;
+                if (merged) {coverage=slots[at+REG_VISIBILITY_KEY_WORDS+word];}
+                if ((coverage&mask)==0u) {continue;}
+                base=layout.reflection(at,!merged);
+                payload=unpackHalf2x16ToFloat(records[5u][base]);
+                if (surface_world_specular(payload.x)!=(world_class==0u) || !surface_reflection_traceable(payload)) {continue;}
+                break;
             }
-            // A traceable slot's mask words, then the next slot.
-            if(word>=last_word) break;
-            if(loop_exhausted(masks,last_word-first_word,REG_LOOP_SITE_REFLECTION_MASK_SCAN)) return false;
-                bits=1u;if (merged) {bits=slots[at+REG_VISIBILITY_KEY_WORDS+word];}
-                bits&=sample_range_mask(word);
-                word++;
-            }
-            if(dense>=(merged ? REG_VISIBILITY_SLOTS : 1u) && pool==0u) return false;
-            if(loop_exhausted(scanned,slot_limit,REG_LOOP_SITE_REFLECTION_SLOT_SCAN)) return false;
-            if (dense<(merged ? REG_VISIBILITY_SLOTS : 1u)) {
-                at=layout.dense(pixel,dense++);
-                if (merged && slots[at]==0u) {dense=REG_VISIBILITY_SLOTS;continue;}
-            } else if (pool!=0u) {
-                if(loop_invalid_index(pool-1u,slot_limit-REG_VISIBILITY_SLOTS,REG_LOOP_SITE_REFLECTION_SLOT_SCAN)) return false;
-                let entry=layout.entry(pool-1u);at=entry+1u;pool=slots[entry];
-            } else {return false;}
-            // Reject uncovered slots before loading their BSDF and prior masks.
-            if (merged && last_word==first_word+1u &&
-                (slots[at+REG_VISIBILITY_KEY_WORDS+first_word]&sample_range_mask(first_word))==0u) {continue;}
-            let base=layout.reflection(at,!merged);
-            let payload=unpackHalf2x16ToFloat(records[5u][base]);
-            if (surface_world_specular(payload.x)!=(world_class==0u) || !surface_reflection_traceable(payload)) {continue;}
             site.receiver=reflection_response(payload);
             for(uint i=0u;i<REG_REFLECTION_BSDF_VECTORS-1u;i++) {site.bsdf.data[i]=float4(unpackHalf2x16ToFloat(records[6u+i*2u][base]),unpackHalf2x16ToFloat(records[7u+i*2u][base]));}
             site.bsdf.data[11]=float4(unpackHalf2x16ToFloat(records[28u][base]),site.bsdf.data[9].w,site.bsdf.data[10].w);
@@ -142,21 +127,19 @@ struct ReflectionSlots {
             distance=asfloat(records[3u][base]);
             site.normal=decode_octahedron(unpackHalf2x16ToFloat(records[4u][base]));
             site.world_specular=world_class==0u;
-            // The slot's baseline is removed once, at its first sample. A
-            // sample of this slot before `begin` ran in an earlier phase,
-            // including one below `begin` in the first word.
-            var earlier=false;
-            if (merged) {
-                for(uint w=0u;w<first_word;w++) {
-                    if (slots[at+REG_VISIBILITY_KEY_WORDS+w]!=0u) {earlier=true;break;}
-                }
-                if (begin%32u!=0u) {
-                    if ((slots[at+REG_VISIBILITY_KEY_WORDS+first_word]&((1u<<(begin%32u))-1u))!=0u) {earlier=true;}
-                }
-            } else {earlier=begin>0u;}
-            baseline_pending=!earlier;
-            word=first_word;
+            // Remove the baseline only in the first batch covering this slot.
+            bits=coverage&mask;
+            baseline_pending=(coverage&prior)==0u;
+            for(uint w=0u;w<word;w++) {
+                if (slots[at+REG_VISIBILITY_KEY_WORDS+w]!=0u) {baseline_pending=false;break;}
+            }
         }
+        let sample=word*32u+firstbitlow(bits);bits&=bits-1u;
+        let at=frame.sampling.z+sample*2u;
+        let offset=asfloat(uint2(sampling[at],sampling[at+1u]))*float2(-1.,1.);
+        receiver=site;receiver.position=frame.eye.xyz+camera.point(float2(selected)+.5+offset,size,site.geometric,distance);
+        receiver.error=screen_world_error(receiver.position,frame);
+        index=uint(frame.temporal.x)*frame.sampling.w+sample;return true;
     }
 }
 

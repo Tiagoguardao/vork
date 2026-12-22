@@ -111,7 +111,10 @@ image.wrap_s: repeat|clamp_to_edge|mirrored_repeat; omitted on a fitted canvas p
 image.wrap_t: repeat|clamp_to_edge|mirrored_repeat; omitted on a fitted canvas paint: clamp_to_edge; default repeat; JSON shape: "repeat"|"clamp_to_edge"|"mirrored_repeat"
 node.angle (light): number; sun full angular diameter in radians; 0 = sharp shadows; default 0.009180432; JSON shape: number
 node.color (light): RGB; JSON shape: [number, number, number]|null
+node.emitter_shape (light): outward_sphere|two_sided_sphere|receiver_facing_disk; finite point and spot emitters; omitted uses profile default; JSON shape: "outward_sphere"|"two_sided_sphere"|"receiver_facing_disk"|null
 node.energy (light): number|null; sun W/m²; local W; environment multiplier; JSON shape: number|null
+node.face_image (light): image-name|inline image|null; still image file filtering rectangle emission in scene-linear RGB; JSON shape: string|Image object|null
+node.falloff_smooth (light): nonnegative squared scene distance; local emission scales by d²/(d²+falloff_smooth) at sampled distance d; default 0; JSON shape: number
 node.illuminates (light): light-link-tag[]|null; receivers with any tag; null=all; []=none; JSON shape: string[]|null
 node.image (light): image-name|inline image|null; LM-63 Type C IES (path only); non-environment lights; emits -Z, no peak normalization; JSON shape: string|Image object|null
 node.lightgroup (light): string|null; [A-Za-z_][A-Za-z0-9_]* (not ungrouped); omit for lightgroup:ungrouped; JSON shape: string|null
@@ -138,6 +141,7 @@ material.double_sided: bool; false culls back faces; default true; JSON shape: b
 material.extinction_majorant: optional finite nonnegative extinction ceiling in inverse world metres; automatic when omitted; JSON shape: number|null
 material.geometries.geometries: mesh-node names; read-only geometry array at the program's canonical sample time; JSON shape: string[]
 material.geometry.geometry: mesh-node name; read-only geometry at the program's canonical sample time; JSON shape: string
+material.graph: {nodes,surface}; excludes program and inputs; JSON shape: Graph object
 material.grid.grid: buffer-name|inline buffer; buffer with a grid; JSON shape: string|Buffer object
 material.inputs: {name: number|vector|bool|enum-token|{image}|{buffer}|{attribute}|{grid}|{aov}|{coverage}|{step}|{channel}|{geometry}}; default {}; JSON shape: {name: number|number[]|boolean|BufferBinding object|GeometryBinding object|GeometryArrayBinding object|TextureBinding object|AttributeBinding object|GridBinding object|AovBinding object|CoverageBinding object|ChannelBinding object|StepBinding object|string}
 material.inputs (std/openpbr): OpenPBR Surface; accepted inputs: base_weight base_color base_metalness specular_weight specular_color specular_roughness specular_roughness_anisotropy specular_ior transmission_weight transmission_color transmission_depth subsurface_weight subsurface_color subsurface_radius subsurface_radius_scale subsurface_scatter_anisotropy coat_weight coat_color coat_roughness coat_roughness_anisotropy coat_ior coat_darkening fuzz_weight fuzz_color fuzz_roughness emission_luminance emission_color thin_film_weight thin_film_thickness thin_film_ior geometry_opacity geometry_thin_walled geometry_normal geometry_tangent geometry_coat_normal geometry_coat_tangent transmission_dispersion_scale transmission_dispersion_abbe_number alpha_cutoff base_diffuse_roughness transmission_scatter transmission_scatter_anisotropy
@@ -185,6 +189,7 @@ material.inputs.transmission_scatter_anisotropy: number; Henyey-Greenstein aniso
 material.inputs.transmission_weight: number; Mix weight between translucent base and opaque base slabs; range [0,1]; units dimensionless; constant|texture|attribute; animatable; default 0
 material.lightgroup: string|null; [A-Za-z_][A-Za-z0-9_]* (not ungrouped); emitting surface/hair/medium materials; omit for lightgroup:ungrouped; JSON shape: string|null
 material.opacity: coverage|transmittance|null; null = coverage, transmittance for transmitting surfaces; coverage = occupied area fraction; transmittance = continuous attenuation by 1 - geometry_opacity; renderer chooses integration; default null; JSON shape: "coverage"|"transmittance"|null
+material.pass_index: 1..65535|null; material index, assigned in canonical address order when omitted; JSON shape: integer|null
 material.priority: integer; highest owns overlapping solid media; equal priorities: last entered wins, simultaneous entries: later solid order wins; lower-priority boundaries change membership only; default 0; JSON shape: integer
 material.program: program-name|inline program|<library>/<module>; std/openpbr, std/hair (curves only), or custom; default std/openpbr; JSON shape: string|Program object
 material.step.step: earlier compositor entry name; clamped bilinear image sampling; JSON shape: string
@@ -315,6 +320,10 @@ render.camera: camera-node-name|null; null = the only authored camera, else firs
 render.cryptomatte_levels: even integer 2..=16; Cryptomatte rank count per pixel (default 6, three RGBA EXR layers per matte type); default 6; JSON shape: integer
 render.duration: number|rational string; seconds; default 125/12; JSON shape: number|string
 render.fps: number|rational string; positive output frames/second; default 24; JSON shape: number|string
+render.mist: distance mask settings for the std/path mist EXR pass; default {}; JSON shape: Mist object
+render.mist.depth: distance in metres from clear to full mist, zero for a step; default 25; JSON shape: number
+render.mist.falloff: quadratic | linear | inverse_quadratic; default quadratic; JSON shape: "quadratic"|"linear"|"inverse_quadratic"
+render.mist.start: nonnegative distance in metres where mist starts; default 5; JSON shape: number
 render.motion_blur: MotionBlur|null; non-null enables; shutter in frames; default null; JSON shape: MotionBlur object|null
 render.motion_blur.position: start|center|end; default center; JSON shape: "start"|"center"|"end"
 render.motion_blur.shutter: number; frames; default 0.5; JSON shape: number
@@ -435,6 +444,6 @@ node [type="node"]: {"type":"node", …}; flat sibling fields: instances; no var
 node [type="mesh"]: {"type":"mesh", …}; flat sibling fields: geometry, instances, materials, morph_weights, skin; no variant wrapper
 node [type="asset"]: {"type":"asset", …}; flat sibling fields: file, materials, nodes; no variant wrapper
 node [type="camera"]: {"type":"camera", …}; flat sibling fields: focus_object, material; no variant wrapper
-node [type="light"]: {"type":"light", …}; flat sibling fields: angle, color, energy, illuminates, image, lightgroup, material, medium, radius, shadowed_by, shape, size, size_y, spot_blend, spot_size, spread, temperature; no variant wrapper
+node [type="light"]: {"type":"light", …}; flat sibling fields: angle, color, emitter_shape, energy, face_image, falloff_smooth, illuminates, image, lightgroup, material, medium, radius, shadowed_by, shape, size, size_y, spot_blend, spot_size, spread, temperature; no variant wrapper
 node [type="text"]: {"type":"text", …}; flat sibling fields: content, direction, fill, font, font-feature-settings, font-size, font-style, font-variation-settings, font-weight, letter-spacing, line-break, line-height, stroke, stroke-width, tab-size, text-align, white-space, width, word-break, word-spacing; no variant wrapper
 node [type="path"]: {"type":"path", …}; flat sibling fields: d, fill, fill-opacity, fill-rule, paint-order, pathLength, stroke, stroke-dasharray, stroke-dashoffset, stroke-linecap, stroke-linejoin, stroke-miterlimit, stroke-opacity, stroke-width; no variant wrapper

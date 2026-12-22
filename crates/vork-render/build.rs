@@ -53,7 +53,7 @@ fn build_hwdecode() {
     // libav structures are versioned. A build without the tested headers keeps
     // the portable reader. The shared libraries are resolved at runtime.
     let mut decoder = cc::Build::new();
-    if avformat::configure(&mut decoder).is_none() { return; }
+    let Some(avformat) = avformat::configure(&mut decoder) else { return };
     decoder.include("../vork-media/native");
     let ptx = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("nv12.ptx");
     let result = std::process::Command::new("clang++").args([
@@ -63,7 +63,7 @@ fn build_hwdecode() {
     if !result.is_ok_and(|s| s.success()) { return; }
     decoder.file("native/hwdecode/reference.c").file("native/hwdecode/nvdec.c").compile("vork_nvdecode");
     println!("cargo:rustc-cfg=vork_nvdecode");
-    println!("cargo:rustc-env=VORK_NATIVE_FOOTAGE_READER=nvdec:60");
+    println!("cargo:rustc-env=VORK_NATIVE_FOOTAGE_READER=nvdec:{avformat}");
 }
 fn simulation_identity(lock: &build_lock::RendererPackages) {
     let mut hash = blake3::Hasher::new();

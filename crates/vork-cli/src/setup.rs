@@ -1,12 +1,47 @@
 //! Native driver calls cannot be cancelled in-process. Supervise required checks
 //! separately from the shader warmup time limit; cache entries publish atomically.
 use anyhow::{Context, Result};
-use std::{fs::File, io::{BufRead, BufReader}, path::Path, process::{Child, ExitStatus}, thread, time::{Duration, Instant}};
+use std::{fs::File, path::Path, process::{Child, ExitStatus}, thread, time::{Duration, Instant}};
 use crate::supervise::{self, JOURNAL, Operation};
 use vork_limits::{SETUP_STAGE_TIMEOUT, SETUP_SUPERVISOR_POLL};
 
-const WARMING: &str = "warming shaders";
-pub const ARCHIVE_WAIT: &str = "waiting for Metal archive setup";
+// One byte per transition, in a dedicated journal shared by this executable
+// and its worker. Progress output never enters the supervision protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Stage { Starting, CatalogueWait, Converter, Ffmpeg, Gpu, Tools, Warmup, Archive, PathArchive, Checkpoint, Reopen }
+
+impl Stage {
+    fn latest(path: &Path) -> Result<(usize, Self)> {
+        let records = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, Self::Starting)),
+            Err(e) => return Err(e.into()),
+        };
+        let Some(&code) = records.last() else { return Ok((0, Self::Starting)) };
+        [Self::Starting, Self::CatalogueWait, Self::Converter, Self::Ffmpeg,
+         Self::Gpu, Self::Tools, Self::Warmup, Self::Archive, Self::PathArchive, Self::Checkpoint, Self::Reopen].into_iter()
+            .find(|stage| *stage as u8 == code).map(|stage| (records.len(), stage)).context("invalid setup stage")
+    }
+}
+
+impl std::fmt::Display for Stage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Starting => "starting setup checks",
+            Self::CatalogueWait => "waiting for shader catalogue setup",
+            Self::Converter => "checking OpenVDB converter",
+            Self::Ffmpeg => "checking FFmpeg",
+            Self::Gpu => "opening GPU",
+            Self::Reopen => "reopening GPU device",
+            Self::Tools => "checking tools",
+            Self::Warmup => "compiling shader pipelines",
+            Self::Archive => "opening GPU pipeline archive",
+            Self::PathArchive => "opening Path archive",
+            Self::Checkpoint => "saving GPU pipeline archives",
+        })
+    }
+}
 
 static CACHE_WARNING: std::sync::Once = std::sync::Once::new();
 
@@ -20,17 +55,17 @@ pub fn warmup_cache_incomplete() -> bool {
     CACHE_WARNING.is_completed()
 }
 
-pub fn stage(name: &str) -> Result<()> {
+pub fn stage(phase: Stage) -> Result<()> {
     if let Some(path) = std::env::var_os(JOURNAL) {
         use std::io::Write;
-        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(std::path::PathBuf::from(path).join("setup"))?;
-        writeln!(file, "setup: {name}").context("report setup stage")?;
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(std::path::PathBuf::from(path).join("setup-state"))?;
+        file.write_all(&[phase as u8]).context("report setup stage")?;
     }
     Ok(())
 }
 
 pub fn bounded(all: bool, skip_warmup: bool, verbose: bool, gpu: Option<vork_render::GpuSelection>, stages: &[u32]) -> Result<()> {
-    let unbounded = all || vork_render::selected_gpu().context(vork_render::failure::FailureKind::Device)? == Some(vork_render::GpuSelection::Cpu);
+    let extended = all || vork_render::selected_gpu().context(vork_render::failure::FailureKind::Device)? == Some(vork_render::GpuSelection::Cpu);
     let journal = supervise::Journal::new()?;
     let mut command = journal.command()?;
     command.args(["setup", "--warmup-worker"]);
@@ -41,16 +76,17 @@ pub fn bounded(all: bool, skip_warmup: bool, verbose: bool, gpu: Option<vork_ren
     for mode in stages { command.args(["--path-stage", &mode.to_string()]); }
     let mut child = command.spawn().context("start setup checks")?;
     let defer_checks = !all && !skip_warmup && stages.is_empty();
-    let limit = if unbounded { SetupLimit::RequiredChecks }
+    let limit = if extended { SetupLimit::Extended }
         else if defer_checks { SetupLimit::Total }
         else { SetupLimit::PerStage };
-    let outcome = wait_bounded(&mut child, &journal.path().join("setup"), SETUP_STAGE_TIMEOUT, limit)?;
+    let outcome = wait_bounded(&mut child, &journal.path().join("setup-state"), SETUP_STAGE_TIMEOUT, limit)?;
     let (status, deadline) = match outcome {
         SetupOutcome::Exited(status) => (Some(status), None),
         SetupOutcome::Deadline(stage) => (None, Some(stage)),
     };
     let result = status.map(|status| supervise::check(status, journal.path(), Operation::Setup)).transpose()?;
-    let capped = deadline.as_ref().is_some_and(|stage| stage == WARMING || defer_checks);
+    let capped = deadline.is_some_and(|stage| defer_checks || matches!(stage, Stage::Archive | Stage::PathArchive | Stage::Checkpoint | Stage::CatalogueWait)
+        || (!all && stage == Stage::Warmup));
     if let Some(path) = std::env::var_os("VORK_SETUP_RECEIPT") {
         let denoiser = match std::fs::read_to_string(journal.path().join("gpu-denoiser")) {
             Ok(value) => Some(value.parse::<bool>()?),
@@ -59,14 +95,15 @@ pub fn bounded(all: bool, skip_warmup: bool, verbose: bool, gpu: Option<vork_ren
         };
         let receipt = serde_json::json!({
             "completed": result.is_some_and(|status| status.success()) && !journal.path().join("warmup-cache-incomplete").try_exists()?,
-            "timed_out": deadline.is_some(), "warmup_capped": capped, "gpu_denoiser": denoiser,
+            "timed_out": deadline.is_some(), "stalled_stage": deadline.map(|s| s.to_string()), "warmup_capped": capped, "gpu_denoiser": denoiser,
         });
         std::fs::write(path, receipt.to_string())?;
     }
     if let Some(stage) = deadline.filter(|_| !capped) {
-        anyhow::bail!("setup timed out while {stage} ({} s limit)", SETUP_STAGE_TIMEOUT.as_secs_f64());
+        anyhow::bail!("setup timed out while {stage} ({} s limit)", limit.timeout(stage, SETUP_STAGE_TIMEOUT).as_secs_f64());
     }
-    if result.is_none() {
+    if let Some(stage) = deadline {
+        eprintln!("Warning: setup timed out while {stage}");
         output!("Setup stopped at its time limit. The rest will be prepared the first time it's needed.");
     }
     if let Some(status) = result.filter(|status| !status.success()) {
@@ -78,31 +115,32 @@ pub fn bounded(all: bool, skip_warmup: bool, verbose: bool, gpu: Option<vork_ren
 }
 
 #[derive(Debug)]
-enum SetupOutcome { Exited(ExitStatus), Deadline(String) }
+enum SetupOutcome { Exited(ExitStatus), Deadline(Stage) }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SetupLimit { Total, PerStage, RequiredChecks }
+enum SetupLimit { Total, PerStage, Extended }
+
+impl SetupLimit {
+    fn timeout(self, stage: Stage, budget: Duration) -> Duration {
+        if self == Self::Extended && stage == Stage::Warmup {
+            vork_limits::SETUP_EXTENDED_WARMUP
+        } else { budget }
+    }
+}
 
 fn wait_bounded(child: &mut Child, path: &Path, budget: Duration, limit: SetupLimit) -> Result<SetupOutcome> {
     let mut start = Instant::now();
-    let mut stage = "starting setup checks".to_owned();
+    let mut state = (0, Stage::Starting);
     loop {
         if let Some(status) = child.try_wait()? { return Ok(SetupOutcome::Exited(status)); }
-        // The journal is small until warmup starts. Stop reading after that phase begins.
-        if stage != WARMING && let Ok(file) = File::open(path) {
-            let mut next = None;
-            for line in BufReader::new(file).lines().map_while(Result::ok) {
-                if let Some(phase) = line.strip_prefix("setup: ") {
-                    next = Some(phase.to_owned());
-                    if phase == WARMING { break; }
-                }
-            }
-            if let Some(next) = next.filter(|next| *next != stage) {
-                stage = next;
-                if limit != SetupLimit::Total { start = Instant::now(); }
-            }
+        let next = Stage::latest(path).inspect_err(|_| { let _ = stop_at_deadline(child); })?;
+        if next != state {
+            state = next;
+            if limit != SetupLimit::Total { start = Instant::now(); }
         }
-        if !(limit == SetupLimit::RequiredChecks && matches!(stage.as_str(), WARMING | ARCHIVE_WAIT)) && start.elapsed() >= budget {
+        let stage = state.1;
+        let timeout = limit.timeout(stage, budget);
+        if start.elapsed() >= timeout {
             if let Some(status) = stop_at_deadline(child).context("stop setup at its time limit")? {
                 return Ok(SetupOutcome::Exited(status));
             }
@@ -112,12 +150,39 @@ fn wait_bounded(child: &mut Child, path: &Path, budget: Duration, limit: SetupLi
     }
 }
 
+#[cfg(target_os = "linux")]
+pub fn seed_probe(command: &mut std::process::Command, budget: Duration) -> std::io::Result<std::process::Output> {
+    // Inherit stderr so a full pipe or a grandchild retaining its write end
+    // cannot keep the worker blocked. The caller discards probe stdout.
+    let mut child = command.stderr(std::process::Stdio::inherit()).spawn()?;
+    let start = Instant::now();
+    loop {
+        if child.try_wait()?.is_some() { return child.wait_with_output(); }
+        if start.elapsed() >= budget {
+            if stop_at_deadline(&mut child)?.is_some() { return child.wait_with_output(); }
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out probing the optional NVIDIA pipeline archive"));
+        }
+        thread::sleep(SETUP_SUPERVISOR_POLL);
+    }
+}
+
+fn reap_terminated(child: &mut Child) -> std::io::Result<ExitStatus> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? { return Ok(status); }
+        if start.elapsed() >= Duration::from_secs(5) {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "setup worker failed to exit after termination"));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[cfg(unix)]
 fn stop_at_deadline(child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
     use std::os::unix::process::ExitStatusExt;
 
     child.kill()?;
-    let status = child.wait()?;
+    let status = reap_terminated(child)?;
     // The worker may have exited between try_wait and kill.
     Ok((status.signal() != Some(9)).then_some(status))
 }
@@ -146,7 +211,7 @@ fn stop_at_deadline(child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
         let error = std::io::Error::last_os_error();
         return child.try_wait()?.map(Some).ok_or(error);
     }
-    let status = child.wait()?;
+    let status = reap_terminated(child)?;
     Ok((!status.code().is_some_and(|code| windows_deadline_status(code as u32))).then_some(status))
 }
 
@@ -182,32 +247,71 @@ mod tests {
     #[test]
     fn entering_warmup_does_not_renew_the_personal_setup_budget() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let journal = root.path().join("setup");
-        std::fs::write(&journal, "setup: opening GPU\n")?;
+        let journal = root.path().join("setup-state");
+        std::fs::write(&journal, [Stage::Gpu as u8])?;
+        let transition = root.path().join("transition");
+        std::fs::write(&transition, [Stage::Warmup as u8])?;
         let mut worker = Command::new("sh").args([
-            "-c", "sleep 0.7 && echo 'setup: warming shaders' >> \"$1\" && exec sleep 0.9", "sh",
-        ]).arg(&journal).spawn()?;
+            "-c", "sleep 0.7 && cat \"$2\" >> \"$1\" && exec sleep 0.9", "sh",
+        ]).arg(&journal).arg(transition).spawn()?;
         let result = wait_bounded(&mut worker, &journal, Duration::from_millis(1200), SetupLimit::Total)?;
-        assert!(matches!(result, SetupOutcome::Deadline(stage) if stage == WARMING));
+        assert!(matches!(result, SetupOutcome::Deadline(stage) if stage == Stage::Warmup));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn optional_seed_deadline_stops_only_the_probe() -> Result<()> {
+        let error = seed_probe(Command::new("sh").args(["-c", "exec sleep 30"]), Duration::from_millis(5)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        let next = seed_probe(Command::new("sh").args(["-c", "exit 7"]), Duration::from_secs(2))?;
+        assert_eq!(next.status.code(), Some(7));
         Ok(())
     }
 
     #[test]
-    fn exhaustive_setup_waits_for_the_archive_lock() -> Result<()> {
+    fn exhaustive_setup_bounds_archive_waits_after_warmup() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let path = root.path().join("setup");
-        std::fs::write(&path, format!("setup: {ARCHIVE_WAIT}\n"))?;
-        let mut worker = Command::new("sh").args(["-c", "exec sleep 0.4"]).spawn()?;
-        let outcome = wait_bounded(&mut worker, &path, Duration::from_millis(5), SetupLimit::RequiredChecks)?;
-        assert!(matches!(outcome, SetupOutcome::Exited(status) if status.success()));
+        let path = root.path().join("setup-state");
+        std::fs::write(&path, [Stage::Warmup as u8, Stage::Archive as u8])?;
+        let mut worker = Command::new("sh").args(["-c", "exec sleep 30"]).spawn()?;
+        let outcome = wait_bounded(&mut worker, &path, Duration::from_millis(5), SetupLimit::Extended)?;
+        assert!(matches!(outcome, SetupOutcome::Deadline(Stage::Archive)));
+        Ok(())
+    }
+
+    #[test]
+    fn catalogue_ownership_is_per_device_and_waits_expire() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let first = root.path().join("gpu-a.entry");
+        let mut owner = Producer::default();
+        owner.acquire(&first)?;
+        let mut other = Producer::default();
+        other.acquire(&root.path().join("gpu-b.entry"))?;
+        let waiter = catalogue_lock(&first)?;
+        assert!(crate::setup_component::wait_for_lock(&waiter, &first, Duration::from_millis(10)).is_err());
+        drop(owner);
+        waiter.try_lock()?;
+        Ok(())
+    }
+
+    #[test]
+    fn worker_death_is_not_an_optional_timeout() -> Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("setup-state");
+        std::fs::write(&path, [Stage::Warmup as u8])?;
+        let mut worker = Command::new("sh").args(["-c", "kill -9 $$"]).spawn()?;
+        let outcome = wait_bounded(&mut worker, &path, Duration::from_secs(2), SetupLimit::Extended)?;
+        assert!(matches!(outcome, SetupOutcome::Exited(status) if status.signal() == Some(9)));
         Ok(())
     }
 
     #[test]
     fn plain_setup_defers_at_any_stage() -> Result<()> {
         let path = std::env::temp_dir().join(format!("vork-setup-test-{}",std::process::id()));
-        for stage in ["checking FFmpeg", "opening GPU", "checking tools", ARCHIVE_WAIT, WARMING] {
-            std::fs::write(&path,format!("setup: {stage}\n"))?;
+        for stage in [Stage::Ffmpeg, Stage::Gpu, Stage::Tools, Stage::CatalogueWait, Stage::Warmup] {
+            std::fs::write(&path,[stage as u8])?;
             let mut slow = Command::new("sh").args(["-c","exec sleep 30"]).spawn()?;
             let result = wait_bounded(&mut slow,&path,Duration::from_millis(5),SetupLimit::Total);
             assert!(matches!(result?, SetupOutcome::Deadline(actual) if actual == stage));
@@ -240,6 +344,7 @@ pub(crate) fn start_catalogue(journal: &Path) -> Result<()> {
     let log_path = cache.with_extension("setup-log");
     let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
     let mut command = Command::new(std::env::current_exe()?);
+    command.env_remove(JOURNAL);
     command.arg("continue-shader-setup").arg(cache);
     if let Some(gpu) = gpu { command.arg("--gpu").arg(gpu); }
     #[cfg(unix)]
@@ -269,29 +374,105 @@ pub(crate) fn start_catalogue(journal: &Path) -> Result<()> {
 }
 
 fn catalogue_lock(cache: &Path) -> std::io::Result<File> {
+    if let Some(parent) = cache.parent() { std::fs::create_dir_all(parent)?; }
     std::fs::OpenOptions::new().create(true).truncate(false).write(true)
         .open(cache.with_extension("setup-lock"))
 }
 
-pub(crate) fn install_catalogue(mut renderer: vork_render::Renderer, tier: vork_render::SetupTier) -> Result<()> {
-    let Some(cache) = renderer.native_catalogue_cache() else { return renderer.install_setup(tier); };
-    let lock = catalogue_lock(cache)?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => {
-            // The ordinary setup supervisor still owns the deadline. Reopen
-            // after the active compiler publishes its last cache generation.
-            drop(renderer);
-            eprintln!("Shader setup is already running on this GPU; waiting for its cache");
-            lock.lock()?;
-            renderer = vork_render::Renderer::new_for_setup(None)?;
-            if matches!(tier, vork_render::SetupTier::Common) && renderer.native_catalogue_cache().is_none() {
-                return Ok(());
+#[derive(Debug)]
+pub struct ProducerUnavailable;
+
+impl std::fmt::Display for ProducerUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("could not reserve the device pipeline cache")
+    }
+}
+
+// This file identifies the active producer only. No cache store
+// transaction or reader lock spans shader compilation.
+#[derive(Default)]
+pub struct Producer {
+    owner: Option<File>,
+    pub waited: bool,
+}
+
+impl Producer {
+    pub fn acquire(&mut self, cache: &Path) -> Result<()> {
+        stage(Stage::CatalogueWait)?;
+        self.claim(cache).context(ProducerUnavailable)?;
+        stage(Stage::Archive)
+    }
+
+    fn claim(&mut self, cache: &Path) -> Result<()> {
+        let lock = catalogue_lock(cache)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                self.waited = true;
+                eprintln!("Shader setup already running for {}", cache.display());
+                crate::setup_component::wait_for_lock(&lock, cache, SETUP_STAGE_TIMEOUT)?;
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        self.owner = Some(lock);
+        Ok(())
+    }
+}
+
+// The reader validates a native library, so transport and file-lock
+// deadlines alone cannot bound its installation.
+pub fn install_usd(required: bool) -> Result<()> {
+    let run = || -> Result<()> {
+        let journal = supervise::Journal::new()?;
+        let mut command = journal.command()?;
+        command.args(["setup", "--usd"]);
+        if !required { command.arg("--all"); }
+        let mut child = command.spawn().context("start OpenUSD reader installation")?;
+        match wait_bounded(&mut child, &journal.path().join("setup-state"), SETUP_STAGE_TIMEOUT, SetupLimit::Total)? {
+            SetupOutcome::Deadline(_) => anyhow::bail!("timed out installing the OpenUSD reader"),
+            SetupOutcome::Exited(status) => {
+                let status = supervise::check(status, journal.path(), Operation::Setup)?;
+                anyhow::ensure!(status.success(), "OpenUSD installation exited with {status}");
+                Ok(())
             }
         }
-        Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+    };
+    if required { return run(); }
+    if let Err(error) = run() { eprintln!("Warning: skipping OpenUSD reader: {error:#}"); }
+    Ok(())
+}
+
+pub const DIRECT: &str = "VORK_DIRECT_SETUP";
+
+pub fn supervise_direct() -> Result<()> {
+    let journal = supervise::Journal::new()?;
+    let mut child = journal.command()?.env(DIRECT, "1").args(std::env::args_os().skip(1)).spawn()?;
+    match wait_bounded(&mut child, &journal.path().join("setup-state"), SETUP_STAGE_TIMEOUT, SetupLimit::Extended)? {
+        SetupOutcome::Deadline(stage) => anyhow::bail!("setup worker timed out while {stage}"),
+        SetupOutcome::Exited(status) => {
+            let status = supervise::check(status, journal.path(), Operation::Setup)?;
+            if !status.success() {
+                drop(journal);
+                std::process::exit(supervise::exit_code(status));
+            }
+            Ok(())
+        }
     }
-    renderer.install_setup(tier)
+}
+
+pub fn activity(activity: vork_render::SetupActivity) -> Result<()> {
+    stage(match activity {
+        vork_render::SetupActivity::Reopen => Stage::Reopen,
+        vork_render::SetupActivity::Archive => Stage::Archive,
+        vork_render::SetupActivity::Warmup => Stage::Warmup,
+        vork_render::SetupActivity::PathArchive => Stage::PathArchive,
+        vork_render::SetupActivity::Checkpoint => Stage::Checkpoint,
+    })
+}
+
+pub fn admit(renderer: &vork_render::Renderer) -> Result<()> {
+    renderer.resolve_setup_caches()?;
+    stage(Stage::Warmup)
 }
 
 #[cfg(target_os = "linux")]
@@ -307,7 +488,7 @@ impl LinuxCpuMask {
     const DEFAULT_WORDS: usize =
         std::mem::size_of::<libc::cpu_set_t>().div_ceil(Self::WORD_BYTES);
     // Cap dynamic sched_getaffinity growth at 1 MiB (8,388,608 CPUs) so a
-    // persistent EINVAL from the kernel or sandbox cannot loop unboundedly.
+    // persistent EINVAL from the kernel or sandbox cannot loop extendedly.
     const MAX_WORDS: usize = (1024 * 1024) / Self::WORD_BYTES;
 
     fn zeroed(words: usize) -> Self {
@@ -777,6 +958,7 @@ fn catalogue_compiler_threads_inherit_foreground_cpu_protection() {
 }
 
 pub(crate) fn continue_catalogue(cache: &Path) -> Result<()> {
+    stage(Stage::CatalogueWait)?;
     let lock = catalogue_lock(cache)?;
     match lock.try_lock() {
         Ok(()) => {}
@@ -786,7 +968,12 @@ pub(crate) fn continue_catalogue(cache: &Path) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     limit_catalogue_cpu();
     let progress = crate::progress::Monitor::start(vork_slang::progress::Phase::Setup("background shader setup"));
-    let renderer = vork_render::Renderer::new_for_setup(None)?;
+    stage(Stage::Gpu)?;
+    let renderer = vork_render::Renderer::new_for_setup(None, &mut |path| {
+        anyhow::ensure!(path == cache, "background device cache differs from the rendered device");
+        stage(Stage::Archive)
+    }, activity)?;
+    admit(&renderer)?;
     let Some(pending) = renderer.native_catalogue_cache() else { progress.finish(); return Ok(()); };
     anyhow::ensure!(pending == cache, "background device cache differs from the rendered device");
     eprintln!("Warming common shader catalogue");

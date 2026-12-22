@@ -1,0 +1,149 @@
+{
+  "version": 2,
+  "buffers": {
+    "p": {
+      "type": "vec3",
+      "data": [
+        [
+          -1,
+          -1,
+          0
+        ],
+        [
+          1,
+          -1,
+          0
+        ],
+        [
+          1,
+          1,
+          0
+        ],
+        [
+          -1,
+          1,
+          0
+        ]
+      ]
+    },
+    "n": {
+      "type": "vec3",
+      "data": [
+        [
+          0,
+          0,
+          1
+        ],
+        [
+          0,
+          0,
+          1
+        ],
+        [
+          0,
+          0,
+          1
+        ],
+        [
+          0,
+          0,
+          1
+        ]
+      ]
+    },
+    "i": {
+      "type": "u32",
+      "data": [
+        0,
+        1,
+        2,
+        0,
+        2,
+        3
+      ]
+    }
+  },
+  "geometry": {
+    "quad": {
+      "attributes": {
+        "POSITION": "p",
+        "NORMAL": "n"
+      },
+      "indices": "i"
+    }
+  },
+  "materials": {
+    "wall": {
+      "inputs": {
+        "base_weight": 0,
+        "specular_weight": 0,
+        "emission_luminance": 1,
+        "emission_color": [
+          1,
+          1,
+          1
+        ]
+      }
+    }
+  },
+  "nodes": [
+    {
+      "name": "camera",
+      "type": "camera",
+      "translation": [
+        0,
+        0,
+        8
+      ],
+      "material": {
+        "program": "std/camera",
+        "inputs": {
+          "projection": "ortho",
+          "ortho_scale": 8
+        }
+      }
+    },
+    {
+      "name": "plane",
+      "type": "mesh",
+      "geometry": "quad",
+      "materials": [
+        "wall"
+      ],
+      "scale": [
+        2,
+        5,
+        1
+      ],
+      "translation": [
+        2.08,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ]
+    }
+  ],
+  "composition": {
+    "space": "3d",
+    "view": {
+      "program": "std/standard",
+      "inputs": {}
+    }
+  },
+  "render": {
+    "resolution": [
+      64,
+      64
+    ],
+    "background": [
+      0,
+      0,
+      0
+    ]
+  }
+}

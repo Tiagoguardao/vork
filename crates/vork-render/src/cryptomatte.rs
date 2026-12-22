@@ -160,11 +160,12 @@ impl InstalledCryptomatte {
         draws: &[crate::install::Draw],
         material_slot_names: &[Option<String>],
         world_root: Option<usize>,
+        mut material_addresses: Option<(&mut [Option<(String, Option<u16>)>], &HashMap<usize, std::sync::Arc<crate::import::bindings::MaterialSlots>>)>,
     ) -> Result<Self> {
         let mut active: Vec<CryptoType> = types.to_vec();
         active.sort();
         active.dedup();
-        if active.is_empty() {
+        if active.is_empty() && material_addresses.is_none() {
             return Ok(Self {
                 types: Vec::new(),
                 levels,
@@ -279,7 +280,6 @@ impl InstalledCryptomatte {
             Ok(bits)
         };
 
-        let _ = scene; // retained for future named-instance/origin extensions
         for (di, draw) in draws.iter().enumerate() {
             let mat_slot = draw_material_slot[di];
             let named_mat = material_slot_names.get(draw.material).and_then(|n| n.as_deref());
@@ -312,13 +312,27 @@ impl InstalledCryptomatte {
                     object_name.push_str(&format!("/instance/{idx}"));
                 }
 
+                let material_address = |binding: Option<&str>, slot: Option<usize>, hierarchy: &str, namespace: &str| match binding.filter(|name| !name.starts_with('~')) {
+                    Some(n) => n.to_owned(),
+                    None => match slot {
+                        Some(index) => format!("{base_path}{hierarchy}#{namespace}[{index}]"),
+                        None => format!("{base_path}{hierarchy}#{namespace}[default]"),
+                    },
+                };
+                if let Some((addresses, bindings)) = material_addresses.as_mut() {
+                    let source = bindings.get(&root.node);
+                    let binding = source.and_then(|source| source.on_node(draw.gltf_node.0, draw.material_slot));
+                    let source_slot = draw.material_slot.map(|i| source.map_or(i, |s| s.source_slot(i)));
+                    let address = source.and_then(|source| source.inline_address(draw.gltf_node.0, draw.material_slot))
+                        .map(|suffix| format!("{base_path}{suffix}"))
+                        .unwrap_or_else(|| material_address(binding, source_slot, "", if matches!(nodes[root.node].node.kind, vork_scene::NodeKind::Asset { .. }) { "source_material" } else { "material" }));
+                    addresses[object as usize] = Some((address, binding
+                        .and_then(|name| scene.materials.get(name)).and_then(|material| material.pass_index)));
+                }
                 for (t, &kind) in active.iter().enumerate() {
                     let name = match kind {
                         CryptoType::Object => object_name.clone(),
-                        CryptoType::Material => match named_mat {
-                            Some(n) => n.to_owned(),
-                            None => format!("{base_path}{imported_suffix}#material[{mat_slot}]"),
-                        },
+                        CryptoType::Material => material_address(named_mat, Some(mat_slot), &imported_suffix, "material"),
                         CryptoType::Asset => {
                             let top = asset_root_node(root.node);
                             let mut asset_name = format!("/{}", node_segment(top));

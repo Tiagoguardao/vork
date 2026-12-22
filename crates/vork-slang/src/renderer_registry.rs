@@ -314,8 +314,11 @@ constants! {
     REG_OUTPUT_FLOAT_DEPTH: u32 = common::OUTPUT_FLOAT_DEPTH as u32 => "u32";
     REG_OUTPUT_FLOAT_NORMALS: u32 = common::OUTPUT_FLOAT_NORMALS as u32 => "u32";
     REG_OUTPUT_FLOAT_MOTION: u32 = common::OUTPUT_FLOAT_MOTION as u32 => "u32";
+    REG_OUTPUT_VECTOR_PREVIOUS: u32 = common::OUTPUT_VECTOR_PREVIOUS as u32 => "u32";
+    REG_OUTPUT_VECTOR_NEXT: u32 = common::OUTPUT_VECTOR_NEXT as u32 => "u32";
     REG_OUTPUT_FLOAT_NOISY: u32 = common::OUTPUT_FLOAT_NOISY as u32 => "u32";
     REG_LIGHT_GROUP_WORD: u32 = common::LIGHT_GROUP_WORD as u32 => "u32";
+    REG_LIGHT_PROFILE_GUIDE_WORD: u32 = common::LIGHT_PROFILE_GUIDE_WORD as u32 => "u32";
     // Blender Z pass background sentinel, metres (finite infinity for EXR).
     REG_FLOAT_COLOR_PLANE: u32 = common::FLOAT_COLOR_PLANE as u32 => "u32";
     REG_FLOAT_DEPTH_PLANE: u32 = common::FLOAT_DEPTH_PLANE as u32 => "u32";
@@ -343,6 +346,9 @@ constants! {
     REG_LIGHT_RAY_OPAQUE: u32 = common::LIGHT_RAY_OPAQUE as u32 => "u32";
     REG_LIGHT_RAY_PHOTON: u32 = common::LIGHT_RAY_PHOTON as u32 => "u32";
     REG_LIGHT_RAY_PHOTON_CANDIDATE: u32 = common::LIGHT_RAY_PHOTON_CANDIDATE as u32 => "u32";
+    REG_EMITTER_OUTWARD_SPHERE: f32 = common::EMITTER_OUTWARD_SPHERE => "f32";
+    REG_EMITTER_TWO_SIDED_SPHERE: f32 = common::EMITTER_TWO_SIDED_SPHERE => "f32";
+    REG_EMITTER_RECEIVER_DISK: f32 = common::EMITTER_RECEIVER_DISK => "f32";
     REG_LIGHT_RAY_SHADOWED: u32 = common::LIGHT_RAY_SHADOWED as u32 => "u32";
     REG_LIGHT_RAY_SHADOWED_BY_ALL: u32 = common::LIGHT_RAY_SHADOWED_BY_ALL as u32 => "u32";
     // Retained diffusion gets this many probes in addition to the exposure budget:

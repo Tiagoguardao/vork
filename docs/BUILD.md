@@ -93,7 +93,13 @@ the binary from the build directory.
 ## Rendering and test dependencies
 
 Start with `vork help` and the scenes in `examples/`. macOS uses Metal; Linux
-uses Vulkan. Install FFmpeg/ffprobe for video commands and encoding tests
+uses Vulkan. The macOS and Linux packages keep their input tools and matching shared
+libraries in `vork-media` beside `vork`. Keep this directory when moving the
+executable. Both ship FFmpeg 9.0.2 with dav1d, libvpx and zimg. The Linux
+`media` target in `dist/linux.Dockerfile` builds the matching headers and
+replaceable shared libraries on Ubuntu 22.04. The macOS recipe is
+`scripts/install-macos-media`. For source builds, tests and
+audio muxing, install FFmpeg and ffprobe
 (`brew install ffmpeg` on macOS, `sudo apt-get install ffmpeg` on Ubuntu).
 
 The public workspace includes CPU unit tests and small fixtures. The text tests
@@ -283,7 +289,7 @@ For a local source build with FFmpeg in a custom prefix, expose its
 `libavformat.pc` on `PKG_CONFIG_PATH` before building. The native reader
 looks for the matching ABI-qualified dylib in the reported library directory,
 then in the Homebrew locations. Distribution builds use pinned headers and
-search the Homebrew locations at runtime. The portable reader handles a missing
+load the package libraries at runtime. The portable reader handles a missing
 native runtime.
 
 The macOS packaging workflow checks the Cargo build receipt for VideoToolbox.
@@ -292,7 +298,7 @@ the native reader.
 
 ### NVIDIA footage on Linux
 
-To include the native CUDA footage reader, install the FFmpeg 6 development headers
+For local builds of the native CUDA footage reader, install the FFmpeg 6 development headers
 (libavformat 60, libavcodec 60 and libavutil 58), pkg-config and clang++ with its
 NVPTX backend before building. On Ubuntu 24.04 the packages are libavformat-dev,
 libavcodec-dev, libavutil-dev, pkg-config and clang. The build embeds the

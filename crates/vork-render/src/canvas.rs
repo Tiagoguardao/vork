@@ -4888,7 +4888,7 @@ pub(crate) struct Request {
 }
 
 /// Render a canvas to the destinations a 3D shot writes: a PNG still, a directory of frames, EXR frames, MP4 or MOV.
-pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHandle<'_, Result<Arc<Renderer>>>, warnings: &crate::warnings::Collector, wall: Instant) -> Result<RenderedShot> {
+pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHandle<'_, Result<Arc<crate::shot::SessionRenderer>>>, warnings: &crate::warnings::Collector, wall: Instant) -> Result<RenderedShot> {
     let Request { reply_pixels, sample_window, scene, call, base, out, outputs, still, first_frame, last_frame, selected, chunk, output_start, cancellable_still, pipeline_timings_before, png_depth, exr_codec, raw_colors, display, no_write, gpu_only, diagnostics, stop, profile_record, export_identity, device_reused, sound, kept, published_canvas, opened, admission_warnings, inputs } = request;
     let _capture = diagnostics.then(|| moda_engine::prof::capture(crate::canvas_timing::category));
     let parse_start = Instant::now();

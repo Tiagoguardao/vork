@@ -86,6 +86,8 @@ impl Resources {
         let stride = d.limits().min_uniform_buffer_offset_alignment.max(32);
         let budget = if retain_budget { s.reflection_budget.clone() } else { Default::default() };
         let paced_samples = v.is_metal && !v.spatial_lighting;
+        // ReflectionSlots reads one coverage word per aligned batch.
+        const _: () = assert!(constants::REFLECTION_BATCH_SAMPLES == u32::BITS);
         let batch = constants::REFLECTION_BATCH_SAMPLES;
         let chunks = if paced_samples { samples } else { samples.div_ceil(batch) };
         let granule = crate::raster_budget::MIN_GROUPS / classes * threads;
@@ -997,7 +999,7 @@ float response(uint test,Closure c,ReflectionBsdf state,float3 view,float3 direc
     var estimate=0.;var visible=0.;
     for(uint i=0u;i<65536u;i++) {
         let u=sample_2d(uint2(id.x,0u),i,65536u,REG_SAMPLING_STREAM_SECONDARY_EMITTER);
-        let source=surface_light_sample<Key>(light,0u,float3(0.),l,c,view,false,REG_RAY_DIFFUSE|REG_RAY_SPECULAR,u,i);
+        let source=surface_light_sample<Key>(light,0u,float3(0.),l,c,view,false,false,REG_RAY_DIFFUSE|REG_RAY_SPECULAR,u,i);
         if(source.pdf<=0.) {continue;}
         let f=response(id.x,c,state,view,source.direction);
         let value=f*source.radiance.r/source.pdf/65536.;

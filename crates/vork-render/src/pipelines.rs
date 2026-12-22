@@ -529,7 +529,7 @@ impl NativeCache {
                         rank += 1;
                         let segment = Arc::new(DeferredSegment { rank, path, loaded: OnceLock::new() });
                         for recipe in recipes {
-                            known.keys.insert(recipe);
+                            // An index entry is a lookup hint, not part of the prepared archive.
                             deferred.by_recipe.entry(recipe).or_default().push(segment.clone());
                         }
                     }
@@ -595,6 +595,7 @@ struct SavedArchive {
 #[cfg(target_os = "macos")]
 fn archive_checkpoint_error(error: impl std::fmt::Display) -> anyhow::Error {
     anyhow::anyhow!("Metal pipeline cache checkpoint failed: {error}")
+        .context(disk_cache::PersistenceFailure)
 }
 
 #[cfg(target_os = "macos")]
@@ -975,28 +976,15 @@ impl Compiler {
                 cache.with_hal_cache::<wgpu::hal::api::Vulkan, _>(|cache| {
                     writer.load_segment(&segment.path, |data, recipes| {
                         // The writer bounds these validated entries to this driver and device.
-                        unsafe { hal.import_pipeline_cache_segment(cache, data, recipes, segment.rank) }
+                        let loaded = unsafe { hal.import_pipeline_cache_segment(cache, data, recipes, segment.rank) };
+                        if loaded {
+                            state.known.lock().unwrap().keys.extend(recipes);
+                        }
+                        loaded
                     });
                 });
             }
         });
-    }
-
-    /// Include all indexed recipes when exporting the setup archive.
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    fn load_all_deferred_segments(&self) {
-        let state = self.cache.get();
-        if !state.segmented || !state.has_deferred_segments.load(std::sync::atomic::Ordering::Acquire) {
-            return;
-        }
-        let entries = {
-            let mut deferred = state.deferred_segments.lock().unwrap();
-            state.has_deferred_segments.store(false, std::sync::atomic::Ordering::Release);
-            std::mem::take(&mut deferred.by_recipe)
-        };
-        for segment in entries.into_values().flatten() {
-            self.load_deferred_segment(state, &segment);
-        }
     }
 
     /// Record each raw Vulkan creation in this compiler's save generation.
@@ -1235,7 +1223,7 @@ impl Compiler {
         let step = crate::timing::begin_cache_save(&self.device, "publish", entry);
         let written = write();
         step.finish(bytes, matches!(written, Ok(true)));
-        Ok(written?)
+        written.context(disk_cache::PersistenceFailure)
     }
     /// Before a setup batch creates pipelines, disable background saves for
     /// every archive on its scheduler. The final explicit save seals each archive.
@@ -1332,7 +1320,9 @@ impl Compiler {
     fn checkpoint_setup_cache_with(&self, _after_drain: impl FnOnce()) -> Result<()> {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         if self.cache.get().segmented {
-            self.load_all_deferred_segments();
+            // Keyed captures survive consolidation. Leave unused captures on
+            // disk: importing every past scene here retains all driver handles
+            // alongside the live pipelines, merged cache and serialized bytes.
             let mut saved = self.cache.get().persistence.saved.lock().unwrap();
             let saved = saved.as_mut().expect("live compiler");
             let cache = self.cache().expect("segmented Vulkan cache");
@@ -1359,15 +1349,16 @@ impl Compiler {
             saved.created = previous;
             #[cfg(test)]
             _after_drain();
-            let data = cache.get_data().context("driver refused to export the setup cache")?;
+            let data = cache.get_data().context("driver refused to export the setup cache")
+                .context(disk_cache::PersistenceFailure)?;
             let hash = blake3::hash(&data);
             let keys_only = saved.hash == Some(hash) && !writer.has_absorbed_segments()
                 && self.publish("pipeline-keys", keys.len(), || writer.publish_keys(&keys))?;
             if !keys_only {
-                anyhow::ensure!(
-                    self.publish("pipeline", data.len(), || writer.publish_consolidated(&data, &keys))?,
-                    "setup could not persist the driver cache"
-                );
+                if !self.publish("pipeline", data.len(), || writer.publish_consolidated(&data, &keys))? {
+                    return Err(anyhow::anyhow!("insufficient space for the driver cache")
+                        .context(disk_cache::PersistenceFailure));
+                }
                 saved.hash = Some(hash);
             }
             {
@@ -1403,12 +1394,21 @@ impl Compiler {
         #[cfg(not(target_os = "macos"))]
         let opaque_cache = true;
         if opaque_cache && saved.created != self.created() && self.cache().is_some_and(|cache| cache.get_data().is_none()) {
-            anyhow::bail!("driver refused to serialize the pipeline cache ({} of {} creations persisted)", saved.created, self.created());
+            return Err(anyhow::anyhow!("driver refused to serialize the pipeline cache ({} of {} creations persisted)", saved.created, self.created())
+                .context(disk_cache::PersistenceFailure));
         }
-        anyhow::ensure!(saved.created == self.created()
-            && (only_exclusions
-                || disk_cache::read_mapped(path).is_some_and(|data| Some(blake3::hash(&data)) == saved.hash)),
-            "setup could not persist the complete driver cache; increase VORK_CACHE_BYTES or free disk space");
+        // The archive and its ledger publish separately. A refused ledger
+        // leaves dirty keys even when the driver blob was written in full.
+        if self.cache.get().known.lock().unwrap().added {
+            return Err(anyhow::anyhow!("setup could not persist the pipeline recipe ledger; increase VORK_CACHE_BYTES or free disk space")
+                .context(disk_cache::PersistenceFailure));
+        }
+        if saved.created != self.created() || (!only_exclusions
+            && !disk_cache::read_mapped(path).is_some_and(|data| Some(blake3::hash(&data)) == saved.hash))
+        {
+            return Err(anyhow::anyhow!("setup could not persist the complete driver cache; increase VORK_CACHE_BYTES or free disk space")
+                .context(disk_cache::PersistenceFailure));
+        }
         #[cfg(target_os = "macos")]
         if let Some(archive) = &saved.archive {
             let coverage = archive.coverage;
@@ -1819,7 +1819,14 @@ impl Compiler {
         Ok(pipeline)
     }
     pub(crate) fn is_known(&self, key: &blake3::Hash) -> bool {
-        self.cache.get().known.lock().unwrap().keys.contains(key.as_bytes())
+        let state = self.cache.get();
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if state.has_deferred_segments.load(std::sync::atomic::Ordering::Acquire)
+            && state.deferred_segments.lock().unwrap().by_recipe.contains_key(key.as_bytes())
+        {
+            return true;
+        }
+        state.known.lock().unwrap().keys.contains(key.as_bytes())
     }
     #[cfg(test)]
     #[cfg(test)]
@@ -1855,7 +1862,7 @@ impl Compiler {
     /// Acknowledge only a published ledger, after its blob or system-cache marker.
     /// False when the store's budget refused it.
     pub(crate) fn save_known(&self, snapshot: Known) -> Result<bool> {
-        let written = snapshot.save()?;
+        let written = snapshot.save().context(disk_cache::PersistenceFailure)?;
         if written {
             let mut known = self.cache.get().known.lock().unwrap();
             // Keys only accumulate. A later insertion still needs another save;
@@ -2330,7 +2337,7 @@ mod known_persistence_tests {
                 disk_cache::TEST_AVAILABLE_SPACE.with(|space| *space.borrow_mut() = Some(Box::new(|_| 0)));
                 let blocked = (|| -> Result<()> {
                     compile(&reopened_device, &compiler, size + 4, extra_recipe, use_path)?;
-                    assert!(compiler.checkpoint_setup_cache().is_err(), "quota refusal must fail setup checkpoint");
+                    assert!(compiler.checkpoint_setup_cache().unwrap_err().is::<disk_cache::PersistenceFailure>());
                     assert_eq!(compiler.saved().0, 1, "refused save must not advance saved count");
                     Ok(())
                 })();
@@ -2474,6 +2481,13 @@ mod known_persistence_tests {
             assert!(!pending(&reopened, &compiler), "prepared pipeline must hit after reopening");
             assert!(!compiler.save_pending(), "warm pipeline hit must not queue publication");
             compiler.save()?;
+            // A warm checkpoint must not import independent fallback captures.
+            let state = compiler.cache.get();
+            let segments = state.deferred_segments.lock().unwrap().by_recipe[recipe.as_bytes()].clone();
+            compiler.checkpoint_setup_cache()?;
+            assert!(segments.iter().all(|segment| segment.loaded.get().is_none()));
+            compiler.ensure_segment_loaded(Some(recipe));
+            assert!(segments.iter().all(|segment| segment.loaded.get().is_some()));
         }
         assert_eq!(segment_count()?, 2);
         Ok(())
@@ -3339,6 +3353,33 @@ impl<P> Drawn<P> {
     }
     pub(crate) fn ready(&self) -> bool {
         self.variant.get().is_some()
+    }
+}
+
+/// Geometry slots publish once. Remember only the keys that had to use
+/// stand-ins. All other handles are immutable for the installation's lifetime.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct GeometrySnapshot {
+    fallback: std::collections::HashSet<GeometryKey>,
+}
+
+impl GeometrySnapshot {
+    pub(crate) fn capture<P>(pipelines: &std::collections::HashMap<GeometryKey, Drawn<P>>) -> Self {
+        let fallback = pipelines.iter().filter_map(|(&key, p)| (!p.ready()).then_some(key)).collect();
+        Self { fallback }
+    }
+
+    pub(crate) fn current<'a, P>(&self, pipelines: &'a std::collections::HashMap<GeometryKey, Drawn<P>>, key: GeometryKey) -> &'a P {
+        let pipeline = &pipelines[&key];
+        if self.fallback.contains(&key) {
+            pipeline.fallback.as_ref().expect("provisional geometry has a stand-in")
+        } else {
+            pipeline.variant.get().expect("published geometry remains available")
+        }
+    }
+
+    pub(crate) fn stale<P>(&self, pipelines: &std::collections::HashMap<GeometryKey, Drawn<P>>) -> bool {
+        self.fallback.iter().any(|key| pipelines[key].ready())
     }
 }
 
@@ -6115,4 +6156,100 @@ mod stage_limit_tests {
         }
         Ok(())
     }
+}
+
+#[test]
+fn geometry_publication_between_views() {
+    let layout = crate::geometry::VertexLayout {
+        points: false, deform: false, tangent: false, uv: [0; 2],
+        color: false, custom: 0, stored_custom: 0,
+    };
+    for role in [
+        Role::ProgramCoverage { program: 0, stage: CoverageStage::Depth },
+        Role::ProgramCoverage { program: 0, stage: CoverageStage::Visibility },
+        Role::ProgramControls { program: 0, features: 0, transparent: false },
+        Role::ProgramControls { program: 0, features: 0, transparent: true },
+    ] {
+        let key = (layout, role);
+        let variant = std::sync::Arc::new(std::sync::OnceLock::new());
+        let pipeline = Drawn {
+            variant: variant.clone(), fallback: Some(1u32), deferred: true,
+            provisional: true, outcome: None, after_submit: None,
+        };
+        let pipelines = std::collections::HashMap::from([(key, pipeline)]);
+        let frame = GeometrySnapshot::capture(&pipelines);
+        assert!(!frame.stale(&pipelines));
+        assert_eq!(*frame.current(&pipelines, key), 1);
+        variant.set(2).unwrap();
+        assert_eq!(*frame.current(&pipelines, key), 1);
+        assert!(frame.stale(&pipelines));
+        let next = GeometrySnapshot::capture(&pipelines);
+        assert_eq!(*next.current(&pipelines, key), 2);
+        assert!(!next.stale(&pipelines));
+    }
+}
+
+#[cfg(all(test, vork_private_tests))]
+#[test]
+#[ignore = "requires supported GPU and pinned Slang"]
+fn geometry_promotion_replays_retained_captures() -> Result<()> {
+    let renderer = crate::test_renderer()?;
+    let mut input: serde_json::Value = vork_scene::v2::from_test_str(include_str!(
+        "../../../scenes/render-image-monitor.json"
+    ))?;
+    input["animation"] = serde_json::json!([]);
+    input["render"]["resolution"] = serde_json::json!([64,64]);
+    input["render"]["settings"]["samples"] = 1.into();
+    // The subject emits its own light. Exclude the shadow producer so the
+    // only publication between submissions is the coverage pipeline.
+    for node in input["nodes"].as_array_mut().unwrap() {
+        if let Some(children) = node.get_mut("children").and_then(serde_json::Value::as_array_mut) {
+            children.retain(|child| child["type"] != "light");
+        }
+    }
+    for image in input["images"].as_object_mut().unwrap().values_mut() {
+        image["render"]["resolution"] = serde_json::json!([48,32]);
+    }
+    let base = std::path::Path::new(".");
+    input["materials"]["subject"] = serde_json::json!({"program":{"source":
+        "struct Inputs {}; Closure surface(ShadingContext ctx, Inputs i) {
+            Closure c = {}; c.geometry_opacity = step(0., ctx.POSITION.y);
+            c.emission_color = float3(0.,1.,0.); c.emission_luminance = 2.; return c;
+        }"}});
+    let installed = &mut renderer.install(crate::test_scene(input, base)?, base)?;
+    // Delay publication of the subject's actual coverage programs until
+    // both slots have submitted with the same opaque stand-ins.
+    let mut publications = Vec::new();
+    for (&key, pipeline) in &mut installed.geometry_pipelines {
+        if !matches!(key.1, Role::ProgramCoverage { .. }) { continue; }
+        let fallback = installed.pipelines.geometry_provisional_fallback(key).unwrap();
+        let recipe = installed.pipelines.geometry_recipe(fallback);
+        let opaque = installed.pipelines.compile_geometry(&renderer.compiler, &recipe)?;
+        let variant = std::sync::Arc::new(OnceLock::new());
+        publications.push((variant.clone(), pipeline.current(true).clone()));
+        *pipeline = Drawn {
+            variant, fallback: Some(opaque), deferred: true,
+            provisional: true, outcome: None, after_submit: None,
+        };
+    }
+    assert!(!publications.is_empty());
+    let mut slot = installed.create_frame_slot(&renderer, crate::ReadbackPrecision::Float)?;
+    let mut other = installed.create_frame_slot(&renderer, crate::ReadbackPrecision::Float)?;
+    let submit = |slot: &mut crate::FrameSlot| -> Result<_> {
+        slot.submit(installed, &renderer, 0.)?;
+        let output = slot.collect(&renderer)?;
+        let revision = installed.transients.submit.lock().unwrap().image_revision;
+        Ok((revision, output.rgba))
+    };
+    assert!(!installed.plan.effects.image_feedback);
+    let initial = submit(&mut slot)?;
+    assert_eq!(submit(&mut other)?.0, initial.0);
+    for (variant, pipeline) in publications {
+        variant.set(pipeline).unwrap();
+    }
+    let refreshed = submit(&mut slot)?;
+    assert!(refreshed.0 > initial.0, "promoted geometry must republish static captures");
+    assert_ne!(refreshed.1, initial.1);
+    assert_eq!(submit(&mut other)?.0, refreshed.0);
+    Ok(())
 }

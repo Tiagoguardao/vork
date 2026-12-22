@@ -2,6 +2,19 @@ LIGHTS
 Area lights emit along local -Z; target rotates the whole emitter. Check the whole transformed
 emitter against walls/glazing, not just its centre.
 Rectangle and ellipse `spread` is the full emission angle in radians (default π). Narrowing it preserves total power and fades the beam to zero at the edge.
+On a rectangle, set `"face_image":{"file":"softbox.png"}` or name a still image file declared in the scene.
+The image filters emission in scene-linear RGB at the sampled face point, using its magnification
+filter and edge wrapping. Set `"mag_filter":"nearest"` on the image for a hard texel boundary. In std/path, covering half a white image with black
+halves the emitted power and darkens that half of its reflection. Previs and final refuse this field.
+A filtered power channel outside the normal 32-bit float range warns and uses zero below the range or the largest finite value above it. The first pixel lies at local
+(+X,+Y). For photon caustics, keep the scene close enough to the world origin that single-precision
+world coordinates can distinguish the light’s texels. Use `image` alongside `face_image` for an angular IES profile.
+For point and spot lights with a positive radius, omit `emitter_shape` to use the profile default.
+Use `outward_sphere` to light only receivers outside the sphere, `two_sided_sphere` to light
+the inside too, or `receiver_facing_disk` for a disk that faces each receiver.
+On local lights, `falloff_smooth` defaults to 0. Set it to a positive squared scene distance
+to soften the light up close. At sampled distance d, the multiplier is d²/(d² + falloff_smooth).
+For example, `falloff_smooth: 1` halves the contribution at one scene unit.
 Point and spot lights with a radius and suns with an angular diameter are hidden
 from the camera by default. Set `visible_camera: true` to show the emitter.
 A hidden sphere can still light fog or appear through refracting glass. A straight
@@ -70,7 +83,7 @@ inherited membership.
 In `std/path` (and custom `primary: "ray"` profiles), automatic progressive photon caustics handle focused refractive and reflective caustics with no profile switch:
 - Casters (static, animated or simulated): solid (`geometry_thin_walled: false`) transmissive non-metal dielectrics with `specular_roughness <= 0.25` or positive `transmission_dispersion_scale` (excluding clear index-matched `specular_ior: 1` glass without dispersion) for refractive caustics, and polished pure conductors (`base_metalness: 1`, `fuzz_weight: 0`, `specular_roughness <= 0.15`) or smooth solid dielectrics (`specular_roughness <= 0.15`) for reflective caustics.
 - Receivers: non-hair surfaces with a diffuse or fuzz lobe (pure glass and pure metal do not gather).
-- Lights: suns with `angle <= 0.25` rad, point or spot lights with `radius: 0` or `radius / distance <= 0.25`, rectangle or ellipse lights with `spread <= 0.35` rad or `area / distance² <= 0.15`, and compact constant-emission meshes (`π r² / distance² <= 0.25`). Each light must cast shadows, keep `visible_diffuse` and `visible_glossy` enabled, omit `illuminates` and `shadowed_by`, and have no finite range cutoff. Broad sources (environments, large close area lights, wide suns) use ordinary path tracing.
+- Lights: suns with `angle <= 0.25` rad, point or spot lights with `radius: 0` or `radius / distance <= 0.25`, rectangle or ellipse lights with `spread <= 0.35` rad or `area / distance² <= 0.15`, and compact constant-emission meshes (`π r² / distance² <= 0.25`). Each light must cast shadows, keep `visible_diffuse` and `visible_glossy` enabled, omit `illuminates` and `shadowed_by`, and have no finite range cutoff. Receiver-facing disks use ordinary path transport. For eligible smoothed lights, photons apply distance falloff at the first scatter. Compact two-sided spheres remain eligible when the caster lies outside the sphere. Broad sources (environments, large close area lights, wide suns) use ordinary path tracing.
 - Parallel panes under sunlight: sunlight also refracts analytically through the parallel faces of a smooth solid OpenPBR pane.
 - Profile limits and clamping: photon caustics respect `secondary.bounces` and the per-lobe bounce limits (`diffuse`, `glossy`, `transmission`), refine progressively with higher sample budgets, and bypass `secondary.indirect_clamp`.
 - Fallback: photon caustics are disabled — falling back to ordinary path tracing with a `photon_caustics_unavailable` warning in the render receipt and `meta.json` `warnings` — when the scene uses participating media/fog, light groups, holdouts or shadow catchers, implicit fields, custom propagation, custom lit receivers, custom/sensor/spectral cameras, or spectral transport beyond glass dispersion. When photon caustics do not apply (or for windows where fast direct light is wanted), set `geometry_thin_walled: true`, use a broader emitter, or use `std/final` for approximate transmission. The optional `mask_caustic` EXR channel marks pixels receiving caustic contributions.

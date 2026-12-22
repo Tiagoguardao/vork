@@ -51,6 +51,10 @@
     #[test]
     fn aov_channels_cannot_shadow_built_in_layers() {
         assert!("aov:heat".parse::<Output>().is_ok());
+        for name in ["normal", "position", "Normal", "Position"] {
+            assert!(format!("aov:{name}").parse::<Output>().is_ok());
+        }
+
         assert!("aov:color".parse::<Output>().unwrap_err().contains("collides"));
         assert!("aov:object_index".parse::<Output>().unwrap_err().contains("collides"));
         assert_eq!(Output::builtins().count(), vork_scene::v2::OUTPUT_CHANNELS.len());
@@ -93,6 +97,8 @@
             denoising_normal: None,
             roughness: None,
             specular_hit_distance: None,
+            world_normal: None,
+            position: None,
             bounce_albedo: None,
             bounce_normal: None,
             bounce_count: None,
@@ -105,6 +111,13 @@
             noisy_rgba: None,
             depth_f32: Some(vec![1.2345679, 1e10]),
             normals_f32: Some(vec![[0.1234567, 0.2345678, 0.964], [0., 0., 0.]]),
+            lobe_colors: None,
+            material_index: None,
+            sample_count: None,
+            mist: None,
+            ao: None,
+            uv: None,
+            vector: None,
             motion_f32: Some(vec![[0., 0.], [0., 0.]]),
             depth_unit_m: 1.,
             depth_u16: vec![100, 0],
@@ -498,6 +511,8 @@
             denoising_normal: None,
             roughness: None,
             specular_hit_distance: None,
+            world_normal: None,
+            position: None,
             bounce_albedo: None,
             bounce_normal: None,
             bounce_count: None,
@@ -510,6 +525,13 @@
             noisy_rgba: Some(vec![[2.0, 0.75, 1.0, 1.0], [0.3, 0.6, 0.9, 0.5]]),
             depth_f32: None,
             normals_f32: None,
+            lobe_colors: None,
+            material_index: None,
+            sample_count: None,
+            mist: None,
+            ao: None,
+            uv: None,
+            vector: None,
             motion_f32: None,
             depth_unit_m: 1.,
             depth_u16: Vec::new(),
@@ -601,6 +623,8 @@
             denoising_normal: None,
             roughness: None,
             specular_hit_distance: None,
+            world_normal: None,
+            position: None,
             bounce_albedo: None,
             bounce_normal: None,
             bounce_count: None,
@@ -613,6 +637,13 @@
             noisy_rgba: None,
             depth_f32: None,
             normals_f32: None,
+            lobe_colors: None,
+            material_index: None,
+            sample_count: None,
+            mist: None,
+            ao: None,
+            uv: None,
+            vector: None,
             motion_f32: None,
             depth_unit_m: 1.,
             depth_u16: Vec::new(),
@@ -696,7 +727,7 @@
             assert!(parsed.requires_exr());
             assert!(parsed.png_suffix().is_none());
         }
-        let pixels = FrameOutput {
+        let mut pixels = FrameOutput {
             aovs: Default::default(),
             light_groups: Default::default(),
             cryptomatte: Default::default(),
@@ -718,6 +749,8 @@
             denoising_normal: Some(vec![[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]]),
             roughness: Some(vec![0.35, 1.0]),
             specular_hit_distance: Some(vec![2.5, 0.0]),
+            world_normal: Some(vec![[0.0, -0.5, 0.8660254], [0.0; 3]]),
+            position: Some(vec![[-2.25, 0.0, 120.75], [0.0; 3]]),
             bounce_albedo: Some(vec![[0.7, 0.3, 0.2], [0.0, 0.0, 0.0]]),
             bounce_normal: Some(vec![[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
             bounce_count: Some(vec![2.25, 0.0]),
@@ -730,6 +763,13 @@
             noisy_rgba: Some(vec![[1., 1., 1., 1.]; 2]),
             depth_f32: None,
             normals_f32: None,
+            lobe_colors: Some(std::array::from_fn(|_| vec![[0.5; 3]; 2])),
+            material_index: Some(vec![37., 0.]),
+            sample_count: Some(vec![0.5, 1.]),
+            mist: Some(vec![0.25, 1.]),
+            ao: Some(vec![[0.25; 3], [1.; 3]]),
+            uv: Some(vec![[0.2, 0.6, 1.], [0.; 3]]),
+            vector: Some(vec![[-8., -4., -2., -6.], [0.; 4]]),
             motion_f32: None,
             depth_unit_m: 1.,
             depth_u16: Vec::new(),
@@ -757,6 +797,7 @@
         let exr = encode_exr_clock(2, 1, &pixels, &outs, crate::ExrCodec::Zip, Some((24, 1)), Default::default(), 1, &[])?;
         let decoded = read().no_deep_data().largest_resolution_level().all_channels()
             .all_layers().all_attributes().from_buffered(std::io::Cursor::new(&exr[0].1))?;
+        assert_eq!(decoded.layer_data.len(), 1);
         let layer = &decoded.layer_data[0];
         let chan = |name: &str| -> Vec<f32> {
             let c = layer.channel_data.list.iter().find(|c| c.name.to_string() == name)
@@ -773,6 +814,20 @@
         assert_eq!(chan("variance.G")[0], 0.02);
         assert_eq!(chan("denoising_albedo.R")[0], 0.8);
         assert_eq!(chan("denoising_normal.Z")[0], 1.0);
+        assert_eq!(chan("Normal.Y"), [-0.5, 0.0]);
+        assert_eq!(chan("diffuse_color.R"), [0.5; 2]);
+        assert_eq!(chan("diffuse_direct.G"), [0.4, 1.0]);
+        assert_eq!(chan("material_index.X"), [37., 0.]);
+        assert_eq!(chan("sample_count.X"), [0.5, 1.]);
+        assert_eq!(chan("Mist.Z"), [0.25, 1.]);
+        assert_eq!(chan("AO.R"), [0.25, 1.]);
+        assert_eq!(chan("UV.U"), [0.2, 0.]);
+        assert_eq!(chan("UV.V"), [0.6, 0.]);
+        assert_eq!(chan("UV.A"), [1., 0.]);
+        for (channel, value) in [("X", -8.), ("Y", -4.), ("Z", -2.), ("W", -6.)] {
+            assert_eq!(chan(&format!("Vector.{channel}")), [value, 0.]);
+        }
+        assert_eq!(chan("Position.Z"), [120.75, 0.0]);
         assert_eq!(chan("roughness.X")[0], 0.35);
         assert_eq!(chan("specular_hit_distance.X")[0], 2.5);
         assert_eq!(chan("bounce_albedo.R")[0], 0.7);
@@ -781,6 +836,21 @@
         assert_eq!(chan("mask_caustic.X")[0], 0.5);
         assert_eq!(chan("mask_volume.X")[1], 1.0);
         assert_eq!(chan("mask_hair.X")[1], 0.75);
+        for lobe in ["diffuse", "glossy", "transmission"] {
+            for c in ['R', 'G', 'B'] {
+                let direct = chan(&format!("{lobe}_direct.{c}"));
+                let indirect = chan(&format!("{lobe}_indirect.{c}"));
+                let color = chan(&format!("{lobe}_color.{c}"));
+                let sum = chan(&format!("{lobe}.{c}"));
+                for i in 0..2 {
+                    assert_eq!((direct[i] + indirect[i]) * color[i], sum[i]);
+                }
+            }
+        }
+        // A missing factor must never discard nonzero transport.
+        pixels.lobe_colors.as_mut().unwrap()[0][0][0] = 0.;
+        assert!(encode_exr_clock(2, 1, &pixels, &outs, crate::ExrCodec::Zip,
+            None, Default::default(), 1, &[]).is_err());
         Ok(())
     }
 

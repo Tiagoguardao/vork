@@ -127,9 +127,12 @@ frame_field!(6);
 
 pub mod compiler;
 
-/// Per-stage wall-clock budget for setup. Exhaustive setup and CPU setup
-/// can run shader warmup without this deadline; required stages still use it.
+/// Default setup budget and per-stage budget for required checks.
 pub const SETUP_STAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Seedless exhaustive compilation can exceed 30 minutes on L4.
+/// Use the installation runner's allowance for exhaustive and CPU warmup.
+pub const SETUP_EXTENDED_WARMUP: std::time::Duration = std::time::Duration::from_secs(5400);
 
 /// Interval at which the setup supervisor observes worker exits and stages.
 pub const SETUP_SUPERVISOR_POLL: std::time::Duration = std::time::Duration::from_millis(100);

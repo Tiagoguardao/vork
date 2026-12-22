@@ -16,7 +16,7 @@ For nested canvas fields, see vork help nodes.
 <!-- all -->
 Device-limit errors name the failing resource, limit and remedy.
 <!-- generated-limits:start -->
-Setup allows 300 seconds per required stage and for default GPU shader warmup. Use `vork setup --all` for warmup without a time limit.
+Setup allows 300 seconds per required stage and for default GPU shader warmup. Exhaustive and CPU setup allow up to 90 minutes per shader warmup stage.
 Scene JSON allows up to 2127 nested arrays and objects, supporting node hierarchies 1000 levels deep.
 `--set samples=N` accepts 1 to 4096 camera samples.
 Audio windows allow up to 3600 seconds. Spectrum queries accept power-of-two windows of 4 to 65536 samples.
@@ -75,8 +75,8 @@ compile missing shader units on first use. On Vulkan, --all also prepares the me
 Plain setup exits successfully at its time limit, including during required GPU/tool checks. Errors from those checks still fail setup. Shader warmup failures,
 including driver compiler crashes, exit 4 and report the adapter and driver.
 Default hardware warmup can defer compilation and still exit successfully. Reruns keep completed cache entries. --skip-warmup still
-checks GPU/tools and installs OpenVDB support in packaged builds. --all warms bundled programs/profiles and built-in descriptors with no
-shader time limit.
+checks GPU/tools and installs OpenVDB support in packaged builds. --all warms bundled programs/profiles and built-in descriptors with up to
+90 minutes per shader warmup stage.
 
 Hair displacement and lit stages are ignored with a warning. Curved propagation
 needs path transport (raster uses straight rays); motion channels are zero with a warning,
@@ -100,7 +100,7 @@ On Linux, install recent Mesa Vulkan drivers (`mesa-vulkan-drivers` on
 Debian/Ubuntu; `mesa-vulkan-drivers` or `vulkan-swrast` elsewhere), then run
 `vork setup --gpu cpu` (or `VORK_GPU=cpu vork setup`) and `VORK_GPU=cpu vork render scene.json --out frame.png`.
 CPU Vulkan needs ray queries and storage buffer arrays. It is slow and opt-in.
-Setup warms the default starter without a shader time limit. First compile can
+Setup warms the default starter with up to 90 minutes per warmup stage. First compile can
 take minutes. The driver pipeline cache is disabled to avoid a lavapipe compiler crash; portable shaders and Mesa
 disk caching can help later runs.
 Lavapipe before Mesa 26.2 can crash when a shader reads a buffer in a branch no thread takes;

@@ -38,6 +38,10 @@ export type CompositeEntry = NameOr | CompositeNode;
  */
 export type NameOr = string | Material;
 /**
+ * A program instance or a local surface graph.
+ */
+export type Material = ProgramMaterial | GraphMaterial;
+/**
  * A material input value. Resources are explicit tagged objects; a plain string is
  * only ever an enum token of the program's reflected input type.
  */
@@ -103,6 +107,8 @@ export type ComputeSchedule = ("frame" | "install") | "simulation";
 export type SimCallback =
   "smoke_source" | "smoke_modifier" | "smoke_force" | "rigid_force" | "particle_force" | "particle_source";
 export type SimReceipt = "rigid" | "smoke_open_floor";
+export type Port = Wire | [unknown, unknown][] | Input;
+export type Surface = Wire | Operation;
 export type CompositeResolution = [number, number] | number;
 /**
  * `2d`: a canvas. `3d`: a closed world (on a node in a canvas).
@@ -189,6 +195,10 @@ export type AimTarget = string | [number, number, number];
  * A resource name or inline definition.
  */
 export type NameOr5 = string | Geometry;
+/**
+ * Geometry of a finite point or spot emitter, as seen by the receiver.
+ */
+export type EmitterShape = "outward_sphere" | "two_sided_sphere" | "receiver_facing_disk";
 export type LightShape = "sun" | "point" | "spot" | "rectangle" | "ellipse" | "environment";
 /**
  * `content`: a string, or styled runs laid out as one text.
@@ -273,6 +283,7 @@ export type AovType = "value" | "color";
  * Output rate: decimal number or reduced rational string (frames per second).
  */
 export type Time = number | string;
+export type MistFalloff = "quadratic" | "linear" | "inverse_quadratic";
 export type MotionBlurPosition = "start" | "center" | "end";
 export type Auto = "auto";
 /**
@@ -479,15 +490,13 @@ export interface Composition {
    */
   viewBox?: [number, number, number, number] | null;
 }
-/**
- * A program instance. Its surface entry shades the assigned geometry.
- */
-export interface Material {
+export interface ProgramMaterial {
   double_sided?: boolean;
   /**
    * Upper bound on absorption plus scattering over all positions, shutter times and channels.
    */
   extinction_majorant?: number | null;
+  graph?: never;
   inputs?: {
     [k: string]: Input;
   };
@@ -499,6 +508,10 @@ export interface Material {
    * Meaning of geometry_opacity; the renderer owns its integration method.
    */
   opacity?: Opacity | null;
+  /**
+   * Discrete compositing index. Equal authored indices select materials together.
+   */
+  pass_index?: number | null;
   /**
    * Highest priority owns an overlapping dielectric region. Equal priorities
    * use the most recently entered solid; simultaneous entries use solid order.
@@ -665,6 +678,46 @@ export interface NamedProgram {
    * Writable single-u32 binding whose element zero is published by publish_stop.
    */
   stop_output?: string | null;
+}
+export interface GraphMaterial {
+  double_sided?: boolean;
+  /**
+   * Upper bound on absorption plus scattering over all positions, shutter times and channels.
+   */
+  extinction_majorant?: number | null;
+  graph: Graph;
+  inputs?: never;
+  /**
+   * Source light group name for an emitting surface, hair or medium material on `std/path`.
+   */
+  lightgroup?: string | null;
+  /**
+   * Meaning of geometry_opacity; the renderer owns its integration method.
+   */
+  opacity?: Opacity | null;
+  /**
+   * Discrete compositing index. Equal authored indices select materials together.
+   */
+  pass_index?: number | null;
+  /**
+   * Highest priority owns an overlapping dielectric region. Equal priorities
+   * use the most recently entered solid; simultaneous entries use solid order.
+   */
+  priority?: number;
+  program?: never;
+}
+export interface Graph {
+  nodes?: {
+    [k: string]: Operation;
+  };
+  surface: Surface;
+}
+export interface Operation {
+  op: string;
+  [k: string]: Port;
+}
+export interface Wire {
+  node: string;
 }
 export interface CompositeNode {
   material: NameOr;
@@ -1471,6 +1524,7 @@ export interface LightNode {
    * 3D world rendered to one picture and placed in the canvas (END-STATE-API §7).
    */
   composition?: Composition | null;
+  emitter_shape?: EmitterShape | null;
   energy?: number | null;
   /**
    * Tool data: any JSON object, kept with the node and read back by `ask`. Rendering ignores it,
@@ -1479,6 +1533,11 @@ export interface LightNode {
   extras?: {
     [k: string]: unknown;
   } | null;
+  /**
+   * Scene-linear RGB filter across a rectangle emitter.
+   */
+  face_image?: NameOr4 | null;
+  falloff_smooth?: number;
   /**
    * 2D canvas only: CSS filter functions over the node's picture, in order.
    * The blur length is the Gaussian standard deviation before transforms.
@@ -1842,6 +1901,7 @@ export interface Render {
   cryptomatte_levels?: number;
   duration?: Clock;
   fps?: Time;
+  mist?: Mist;
   motion_blur?: MotionBlur | null;
   /**
    * @minItems 2
@@ -1853,6 +1913,11 @@ export interface Render {
 export interface Aov {
   name: string;
   type: AovType;
+}
+export interface Mist {
+  depth?: number;
+  falloff?: MistFalloff;
+  start?: number;
 }
 export interface MotionBlur {
   position?: MotionBlurPosition;

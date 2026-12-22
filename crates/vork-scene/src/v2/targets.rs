@@ -467,6 +467,7 @@ impl Scene {
                         self.materials.keys().map(String::as_str),
                     )
                 })?;
+                ensure!(material.graph.is_none(), "track {}: graph materials have no program inputs", display_path(path));
                 if segment(path, 2, "\"inputs\"")? != "inputs" {
                     return Err(bad_segment(path, 2, "material field", ["inputs"]));
                 }
@@ -1568,6 +1569,16 @@ mod tests {
             assert!(error.contains(expect), "{bad:?}: {error}");
         }
     }
+    #[test]
+    fn graph_materials_have_no_program_input_tracks() {
+        let scene: Scene = crate::v2::from_test_value(serde_json::json!({
+            "version":2, "nodes":[{"type":"camera"}],
+            "materials":{"paint":{"graph":{"surface":{"op":"open_pbr_surface"}}}}
+        })).unwrap();
+        let target = ["materials","paint","inputs","base_metalness"].map(String::from);
+        assert!(scene.resolve_target(&target, &scene.nodes_by_name()).is_err());
+    }
+
     #[test]
     fn key_shapes_buffers_and_kinds_fail_validation() {
         let check = |tracks: serde_json::Value, blend: &str, expect: &str| {

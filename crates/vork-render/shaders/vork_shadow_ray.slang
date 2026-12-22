@@ -107,7 +107,7 @@ public RasterShadowVisibility shadow_connection_transmittance<P:IProgram,G:IHitG
 #ifdef VORK_NO_CONNECTION_TRANSMISSION
         // Scalar coverage is sufficient once installed closure proofs exclude
         // transmission. Opaque blockers terminate immediately without hit-table
-        // reads; fractional shared-edge crossings deduplicate in registers.
+        // reads; fractional edge hits read the mesh connectivity.
 #ifdef VORK_NATIVE_CURVES
         if (candidate.barycentrics.x == -2.) {
             transmission=shadow_candidate_transmittance<P,G,false,V>(geometry,scene,words,candidate,query.CandidateWorldToObject3x4(),ray,candidate_distance,footprint,sample_index);
@@ -117,7 +117,7 @@ public RasterShadowVisibility shadow_connection_transmittance<P:IProgram,G:IHitG
         if (material_blocks_connection(material)) {
             transmission=RasterShadowVisibility(float3(0.));
         } else {
-            if (!edge_dedup.accept(candidate.instance_index,query.CandidateTriangleFrontFace(),candidate.barycentrics,candidate_distance)) {continue;}
+            if (!edge_dedup.accept(geometry,candidate,query.CandidateTriangleFrontFace())) {continue;}
             transmission=RasterShadowVisibility(float3(1.-candidate_coverage<P,G,V>(geometry,words,candidate,query.CandidateWorldToObject3x4(),ray.Direction,footprint)));
         }
 #ifdef VORK_NATIVE_CURVES
@@ -126,7 +126,7 @@ public RasterShadowVisibility shadow_connection_transmittance<P:IProgram,G:IHitG
 #else
         if (candidate.barycentrics.x != -2.
             && (material_records[objects[candidate.instance_custom_data].material_index].tag.z & REG_FLAG_RASTER_OPAQUE_BLOCKER) == 0u
-            && !edge_dedup.accept(candidate.instance_index,query.CandidateTriangleFrontFace(),candidate.barycentrics,candidate_distance)) {
+            && !edge_dedup.accept(geometry,candidate,query.CandidateTriangleFrontFace())) {
             continue;
         }
         transmission=shadow_candidate_transmittance<P,G,false,V>(geometry,scene,words,candidate,query.CandidateWorldToObject3x4(),ray,candidate_distance,footprint,sample_index);

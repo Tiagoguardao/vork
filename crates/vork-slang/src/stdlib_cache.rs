@@ -468,8 +468,10 @@ fn prewarm_bundle(
     };
 
     let written = write_disk_bundle(cache_dir, key, &stdlib.blobs)
+        .context(PersistenceFailure)
         .with_context(|| format!("persist {label} Slang stdlib bundle to {}", path.display()))?;
     let verified = validate_disk_bundle(cache_dir, key, Some(&stdlib.blobs))
+        .context(PersistenceFailure)
         .with_context(|| format!("validate persisted {label} Slang stdlib bundle"))?;
     mem_cache()
         .lock()
@@ -641,6 +643,7 @@ mod tests {
         let err = compiler
             .prewarm_surface_stdlib(&abi, &file_dest)
             .expect_err("regular-file cache_dir must fail");
+        assert!(err.is::<PersistenceFailure>());
         let msg = format!("{err:#}");
         assert!(
             msg.contains("create Slang stdlib cache directory")
@@ -655,6 +658,7 @@ mod tests {
         let err = compiler
             .prewarm_surface_stdlib(&abi, rename_fail_dir.path())
             .expect_err("directory at target bundle path must fail");
+        assert!(err.is::<PersistenceFailure>());
         let msg = format!("{err:#}");
         assert!(
             msg.contains("publish Slang stdlib bundle")
@@ -697,6 +701,7 @@ mod tests {
         let err = broken
             .prewarm_surface_stdlib(&abi, fresh_dir.path())
             .expect_err("missing compiler executable must fail");
+        assert!(!err.is::<PersistenceFailure>());
         let msg = format!("{err:#}");
         assert!(
             msg.contains("query Slang compiler version"),

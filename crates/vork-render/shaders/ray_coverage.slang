@@ -102,31 +102,32 @@ public bool reflection_candidate_accepts<P:IProgram,G:IHitGeometry>(G g,Structur
 // An all-candidate ray query can report both triangles along a shared edge on
 // non-watertight intersectors, while watertight hardware reports only one
 // (using its own tie-breaker, which can disagree with any stateless rule).
-// Track the 4 most recent edge crossings (any barycentric <= 0) per ray in
-// registers and skip only duplicates at the same instance, facing, and distance.
+// A ray intersects an indexed segment at most once. Use the unordered
+// endpoints, or the single vertex at a corner. Rays::new gives each point
+// row its own TLAS instance and alpha_table sets its index offset.
 public struct EdgeCrossingDedup {
-    uint k0, k1, k2, k3;
-    float t0, t1, t2, t3;
+    uint3 k0, k1, k2, k3;
 
     public __init() {
-        k0 = ~0u; k1 = ~0u; k2 = ~0u; k3 = ~0u;
-        t0 = 0.; t1 = 0.; t2 = 0.; t3 = 0.;
+        k0 = k1 = k2 = k3 = uint3(~0u);
     }
 
     [mutating]
-    public bool accept(uint instance_index, bool front_face, float2 barycentrics, float distance) {
-        let w = 1. - (barycentrics.x + barycentrics.y);
-        if (w > 0. && barycentrics.x > 0. && barycentrics.y > 0.) { return true; }
-        let key = (instance_index << 1u) | uint(front_face);
-        let tolerance = 4. * REG_FP32_GAMMA7 * max(1., abs(distance));
-        if ((k0 == key && abs(t0 - distance) <= tolerance)
-            || (k1 == key && abs(t1 - distance) <= tolerance)
-            || (k2 == key && abs(t2 - distance) <= tolerance)
-            || (k3 == key && abs(t3 - distance) <= tolerance)) {
-            return false;
-        }
+    public bool accept<G:IHitGeometry>(G g, RayIntersection hit, bool front_face) {
+        let uv = hit.barycentrics;
+        let w = 1. - (uv.x + uv.y);
+        if (w > 0. && uv.x > 0. && uv.y > 0.) return true;
+
+        let record = instance_hit_record(g, hit.instance_index);
+        let base = hit.primitive_index * 3u;
+        // First and last strictly positive barycentric coordinates.
+        let i = base + (w > 0. ? 0u : uv.x > 0. ? 1u : 2u);
+        let j = base + (uv.y > 0. ? 2u : uv.x > 0. ? 1u : 0u);
+        let a = hit_vertex_index(g, record, i);
+        let b = hit_vertex_index(g, record, j);
+        let key = uint3((hit.instance_index << 1u) | uint(front_face), min(a,b), max(a,b));
+        if (all(k0 == key) || all(k1 == key) || all(k2 == key) || all(k3 == key)) return false;
         k3 = k2; k2 = k1; k1 = k0; k0 = key;
-        t3 = t2; t2 = t1; t1 = t0; t0 = distance;
         return true;
     }
 };

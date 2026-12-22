@@ -6,7 +6,10 @@ _Static_assert(LIBAVFORMAT_VERSION_MAJOR == VORK_DIST_AVFORMAT_MAJOR, "unexpecte
 // Stable Homebrew opt links survive patch upgrades, including versioned kegs.
 static void *open_avformat(void) {
 #define AV_DYLIB "/libavformat." STR(LIBAVFORMAT_VERSION_MAJOR) ".dylib"
-#if defined(VORK_LOCAL_AV_LIBDIR) && !defined(VORK_DIST_AVFORMAT_MAJOR)
+#ifdef VORK_DIST_AVFORMAT_MAJOR
+  return dlopen("@executable_path/vork-media" AV_DYLIB, RTLD_NOW | RTLD_LOCAL);
+#else
+#ifdef VORK_LOCAL_AV_LIBDIR
   void *local = dlopen(VORK_LOCAL_AV_LIBDIR AV_DYLIB, RTLD_NOW | RTLD_LOCAL);
   if (local) return local;
 #endif
@@ -26,9 +29,14 @@ static void *open_avformat(void) {
     }
   }
   return NULL;
+#endif
 }
 #else
 static void *open_avformat(void) {
+#ifdef VORK_DIST_AVFORMAT_MAJOR
+  return dlopen("$ORIGIN/vork-media/libavformat.so." STR(LIBAVFORMAT_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
+#else
   return dlopen("libavformat.so." STR(LIBAVFORMAT_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
+#endif
 }
 #endif

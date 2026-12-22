@@ -134,7 +134,10 @@ float thin_diffuse_probability(Closure c) {
 #if (defined(VORK_SURFACE_SLANG_OUTLINE) && (defined(VORK_NO_IMPLICIT) || !defined(VORK_CAMERA_SPLIT))) || defined(VORK_PATH_SURFACE_SLANG_OUTLINE)
 [noinline]
 #endif
-float3 direct_brdf_prepared(Closure c, float3 view, float3 light, uint mask, float3 diffuse, float3 metal_compensation,float reflection_scale=1.) {
+float3 direct_brdf_prepared(Closure c, float3 view, float3 light, uint mask, float3 diffuse, float3 metal_compensation,float reflection_scale,
+    out float3 h,out float distribution) {
+    // Reuse the reflected half vector and GGX distribution in the transport PDF.
+    h=0.; distribution=0.;
     let n=c.geometry_normal;
     let nl=max(dot(n,light),0.);
     if (nl<=0.) {return float3(0.);}
@@ -143,12 +146,17 @@ float3 direct_brdf_prepared(Closure c, float3 view, float3 light, uint mask, flo
     // evaluate Fresnel/GGX only to select it away for diffuse-only transport.
     var specular=float3(0.);
     if((mask&REG_RAY_SPECULAR)!=0u) {
-        let h=normalize(view+light);
+        h=normalize(view+light);
+        distribution=microfacet_distribution(c,h);
         let vh=max(dot(view,h),0.);
         let f=surface_reflection(c,vh,metal_compensation);
-        specular=f*microfacet_distribution(c,h)*microfacet_visibility(c,view,light);
+        specular=f*distribution*microfacet_visibility(c,view,light);
     }
     return (select((mask&REG_RAY_DIFFUSE)!=0u,diffuse,float3(0.))+select((mask&REG_RAY_SPECULAR)!=0u,reflection_scale*specular,float3(0.)))*nl;
+}
+float3 direct_brdf_prepared(Closure c, float3 view, float3 light, uint mask, float3 diffuse, float3 metal_compensation,float reflection_scale=1.) {
+    float3 h; float distribution;
+    return direct_brdf_prepared(c,view,light,mask,diffuse,metal_compensation,reflection_scale,h,distribution);
 }
 float2 specular_quadrature_point(uint i, float2 rotation, uint samples) {
     return frac(rotation+float2((float(i)+.5)/float(samples),float(reversebits(i)>>8u)*(1./16777216.)));

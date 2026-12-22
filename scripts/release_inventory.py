@@ -95,6 +95,15 @@ def stage_library_inputs(binary, source_root, stage):
     return [path.as_posix() for path in paths]
 
 
+# The shared libraries and both decoder tools come from one LGPL build.
+LINUX_MEDIA = (
+    'ffmpeg', 'ffprobe', 'libavcodec.so.63', 'libavformat.so.63', 'libavutil.so.61',
+    'libavdevice.so.63', 'libavfilter.so.12', 'libswresample.so.7', 'libswscale.so.10',
+    'libvpx.so.11', 'libvpx-LICENSE', 'libvpx-PATENTS',
+    'libdav1d.so.7', 'libzimg.so.2', 'zimg-COPYING', 'COPYING.LGPLv2.1', 'dav1d-COPYING', 'dav1d-PATENTS', 'ffmpeg-9.0.2.tar.xz',
+)
+
+
 def registry_runtime(tree, platform, *, dist_dir=DIST):
     """Select the same files for registry assembly and byte verification."""
     tree = tree.resolve()
@@ -107,6 +116,8 @@ def registry_runtime(tree, platform, *, dist_dir=DIST):
     executables = native_executables(platform)
     runtime_paths.update(map(Path, (*executables, *(d for d in executables.values() if d),
                                    'slang', 'oidn', 'shaders')))
+    if platform == 'linux-x64':
+        runtime_paths.update(Path('vork-media') / name for name in LINUX_MEDIA)
     for path in sorted(runtime_paths | {Path('sdk'), Path('python')}):
         if not (tree / path).exists():
             raise ValueError(f'incomplete release tree: missing {path.as_posix()}')
@@ -123,7 +134,7 @@ def registry_runtime(tree, platform, *, dist_dir=DIST):
     runtime_paths.update(paths)
     archive_only.difference_update(paths)
     if platform == 'darwin-arm64':
-        runtime_paths.add(Path('macos-runtime.json'))
+        runtime_paths.update((Path('macos-runtime.json'), Path('vork-media')))
     if platform == 'linux-x64' and (tree / 'vork-build.json').exists():
         runtime_paths.add(Path('vork-build.json'))
     parents = {parent for path in runtime_paths | archive_only for parent in path.parents}

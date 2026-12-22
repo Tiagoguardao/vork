@@ -29,6 +29,13 @@ Derive a profile with `{"version":1,"base":"std/final","sampling":{"samples":16}
 Judge materials and lighting with std/path, std/final or the scene’s own profile (`vork help profiles`). Inspect animation across a contact sheet; revise, approve a better-quality still,
 then render the full output. Budget from measured render time. Save each render for comparison.
 
+Use built-in std material programs for the looks they already provide, including
+`std/openpbr` for direct constant, image and attribute bindings. In `std/path`,
+write a material graph for procedural OpenPBR surfaces that use noise, ramps,
+math, mixes or transformed textures. See `vork help materials --all`. Graphs
+avoid per-material Slang compilation. Use custom Slang for stages or surface
+behavior the graph cannot express, or when a custom surface must run in a raster profile.
+
 Before approving a still, check it against each thing the request asked for, and
 measure, do not trust your impression of your own picture: crop the subject and
 compare its colour with the light it should carry (a face beside a red neon

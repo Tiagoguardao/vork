@@ -201,18 +201,26 @@ pub(crate) fn edge_uses(indices: &[u32], key: impl Fn(u32) -> [u32; 3]) -> (std:
     triangle_edge_uses(indices.chunks_exact(3).map(|triangle| [0, 1, 2].map(|k| key(triangle[k]))))
 }
 
+/// Canonical edge keys and their directed winding contributions in face order.
+pub(crate) fn triangle_edges<K: Ord + Copy>(corners: [K; 3]) -> Option<[([K; 2], i32); 3]> {
+    if corners[0] == corners[1] || corners[1] == corners[2] || corners[2] == corners[0] { return None; }
+    Some(std::array::from_fn(|k| {
+        let (a,b) = (corners[k], corners[(k+1)%3]);
+        if a < b { ([a,b], 1) } else { ([b,a], -1) }
+    }))
+}
+
 pub(crate) fn triangle_edge_uses<K: Ord + std::hash::Hash + Copy>(
     triangles: impl Iterator<Item = [K; 3]>,
 ) -> (std::collections::HashMap<[K; 2], (u32, i32)>, bool) {
     let mut edges = std::collections::HashMap::<[K; 2], (u32, i32)>::new();
     let mut degenerate = false;
     for corners in triangles {
-        if corners[0] == corners[1] || corners[1] == corners[2] || corners[2] == corners[0] {degenerate = true; continue;}
-        for k in 0..3 {
-            let (a, b) = (corners[k], corners[(k + 1) % 3]);
-            let edge = edges.entry(if a < b {[a, b]} else {[b, a]}).or_default();
+        let Some(face) = triangle_edges(corners) else { degenerate = true; continue; };
+        for (key, winding) in face {
+            let edge = edges.entry(key).or_default();
             edge.0 += 1;
-            edge.1 += if a < b {1} else {-1};
+            edge.1 += winding;
         }
     }
     (edges, degenerate)
@@ -775,6 +783,8 @@ pub(crate) fn deformation(
         }
     }
     Ok(Deform {
+        diagnostic_primitive: None,
+        diagnostic_positions: None,
         cpu: None,
         native: None,
         job: 0,

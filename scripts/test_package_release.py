@@ -26,7 +26,7 @@ from shader_bundle import (BLOB_SUFFIX, LEDGER_SUFFIX, MAX_SEGMENT_HEADER_KEYS, 
                            verify_cache_entry_file, verify_native_seed_asset, write_pipeline_seeds)
 from shader_compiler import preparation_identity
 from radv_receipts import contract
-from release_inventory import registry_runtime
+from release_inventory import LINUX_MEDIA, registry_runtime
 from runtime_platform import check_runtime_platform, macos_manifest, verify_macos_manifest
 import struct
 
@@ -1122,12 +1122,14 @@ class PackageReleaseTests(unittest.TestCase):
                   f'    print({json.dumps(library_files)!r})\nelse:\n'
                   f"    print('vork {version} (commit {commit}; API v2)')\n", True)
             write(root / 'vork-slang-filesystem', 'raise SystemExit(0)\n', True)
+            for name in LINUX_MEDIA:
+                write(root / 'vork-media' / name)
             messages = root / 'cargo.jsonl'
             write(messages, json.dumps({
                 'reason': 'build-script-executed',
                 'package_id': 'path+file:///src/crates/vork-render#0.6.2',
                 'env': [
-                    ['VORK_NATIVE_FOOTAGE_READER', 'nvdec:60'],
+                    ['VORK_NATIVE_FOOTAGE_READER', 'nvdec:63'],
                     ['VORK_PORTABLE_CATALOGUE', 'a' * 64],
                     ['VORK_NATIVE_CATALOGUE_PROTOCOL', 'v2'],
                 ],
@@ -1139,7 +1141,7 @@ class PackageReleaseTests(unittest.TestCase):
             self.assertEqual(json.loads(build_receipt.read_text()), {
                 'binary_sha256': hashlib.sha256((root / 'vork').read_bytes()).hexdigest(),
                 'native_catalogue_protocol': 'v2',
-                'native_footage_reader': 'nvdec:60',
+                'native_footage_reader': 'nvdec:63',
                 'portable_catalogue': CATALOGUE.decode(),
             })
             slang = root / 'slang'
@@ -1317,6 +1319,8 @@ class PackageReleaseTests(unittest.TestCase):
             (tree / 'vork').chmod(0o644)
             runtime = registry_runtime(tree, 'linux-x64')
             self.assertIn('vork-release.json', runtime)
+            for name in LINUX_MEDIA:
+                self.assertIn('vork-media/' + name, runtime)
             for relative in library_files:
                 self.assertEqual(runtime[relative].read_bytes(), (ROOT / relative).read_bytes())
             self.assertNotIn('libraries/std/profiles/realtime.json', runtime)

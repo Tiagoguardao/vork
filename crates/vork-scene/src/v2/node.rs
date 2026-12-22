@@ -380,6 +380,12 @@ pub enum NodeKind {
         #[serde(default)]
         #[schemars(extend("x-source" = "Blender 5.2.1 Light.shadow_soft_size (Add Light default)", "x-help-path" = "light.radius", "x-help" = "number; point/spot emitter radius (shadow softness)"))]
         radius: f32,
+        #[serde(default)]
+        #[schemars(extend("x-source" = "Blender Light Falloff Smooth", "x-help-path" = "light.falloff_smooth", "x-help" = "nonnegative squared scene distance; local emission scales by d²/(d²+falloff_smooth) at sampled distance d"))]
+        falloff_smooth: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("x-source" = "vork finite local light geometry", "x-help-path" = "light.emitter_shape", "x-help" = "outward_sphere|two_sided_sphere|receiver_facing_disk; finite point and spot emitters; omitted uses profile default"))]
+        emitter_shape: Option<EmitterShape>,
         #[serde(default = "constants::spot_size")]
         #[schemars(extend("x-source" = "Blender 5.2.1 SpotLight.spot_size", "x-help-path" = "light.spot_size", "x-help" = "number; full cone angle"))]
         spot_size: f32,
@@ -397,6 +403,10 @@ pub enum NodeKind {
         #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "light.image", "x-help" = "image-name|inline image|null; LM-63 Type C IES (path only); non-environment lights; emits -Z, no peak normalization"))]
         #[schemars(with = "Option<NameOr<Image>>")]
         image: Option<String>,
+        /// Scene-linear RGB filter across a rectangle emitter.
+        #[schemars(extend("x-source" = "USD Lux RectLight texture:file", "x-help-path" = "light.face_image", "x-help" = "image-name|inline image|null; still image file filtering rectangle emission in scene-linear RGB"))]
+        #[schemars(with = "Option<NameOr<Image>>")]
+        face_image: Option<String>,
         /// Physical world fog material on an environment light.
         #[schemars(extend("x-source" = "vork (physical medium)", "x-help-path" = "light.medium", "x-help" = "material-name|inline material|null; environment only; authored medium program for world fog"))]
         #[schemars(with = "Option<NameOr<Material>>")]

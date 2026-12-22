@@ -35,7 +35,7 @@ const GROUP_WIDTH: u32 = 64;
 
 const _: () = {
     assert!(constants::LIGHT_SHADOW_OFFSET_WORDS == 8);
-    assert!(std::mem::size_of::<crate::lights::Light>() == 160);
+    assert!(std::mem::size_of::<crate::lights::Light>() == 176);
     assert!(std::mem::offset_of!(crate::lights::Light, shadow_offsets) == 0);
     assert!(std::mem::offset_of!(crate::lights::Light, position) == 32);
     assert!(std::mem::offset_of!(crate::lights::Light, direction) == 48);
@@ -44,7 +44,7 @@ const _: () = {
     assert!(std::mem::offset_of!(crate::lights::Light, emitter_u) == 96);
     assert!(std::mem::offset_of!(crate::lights::Light, emitter_v) == 112);
     assert!(std::mem::offset_of!(crate::lights::Light, emission) == 128);
-    assert!(std::mem::offset_of!(crate::lights::Light, projection) == 144);
+    assert!(std::mem::offset_of!(crate::lights::Light, projection) == 160);
 };
 
 pub(crate) struct Pipelines {
@@ -243,6 +243,7 @@ struct Light {{\n\
     emitter_u: vec4<f32>,\n\
     emitter_v: vec4<f32>,\n\
     emission: vec4<f32>,\n\
+    falloff: vec4<f32>,\n\
     projection: vec4<f32>,\n\
 }};\n\
 const LIGHT_RAY_WORD: u32 = {ray_word}u;\n\

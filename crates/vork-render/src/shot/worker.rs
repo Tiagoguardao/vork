@@ -21,7 +21,7 @@ use crate::asset_revision::FileVersion;
 use crate::asset_revision::file_versions;
 use published_files::PublishedFiles;
 use moda_text::degraded::FontInputs;
-use super::{Installation, RetainedState, Shot};
+use super::{SessionRenderer, Installation, RetainedState, Shot};
 use crate::{InstalledScene, Renderer};
 use anyhow::{Context, Result};
 use std::{path::{Path, PathBuf}, sync::Arc, time::Instant};
@@ -84,7 +84,7 @@ pub struct Worker {
     has_prefix: bool,
     progressive_slot: Option<Box<crate::FrameSlot>>,
     loss: crate::failure::SessionLoss,
-    renderer: Option<Arc<Renderer>>,
+    renderer: Option<Arc<SessionRenderer>>,
     open: Option<Open>,
     /// Installations renders have drawn from.
     installs: u64,
@@ -126,6 +126,29 @@ struct RevisionSources {
     absent: std::collections::BTreeMap<PathBuf, vork_inputs::ReadError>,
     published: Arc<PublishedFiles>,
 }
+/// Keep dependency witnesses, never the published media or GPU installation.
+pub(crate) struct PreviewInputs {
+    digest: blake3::Hash,
+    omissions: vork_scene::v2::DeliveryOmissions,
+    base: PathBuf,
+    assets: vork_inputs::Receipt,
+    host: vork_inputs::Receipt,
+    fonts: FontInputs,
+    compiler: Option<crate::programs::session_inputs::Capture>,
+    settings: vork_scene::Settings,
+}
+
+impl PreviewInputs {
+    pub(crate) fn matches(&self, next: &Self, same_revision: bool) -> bool {
+        self.digest == next.digest && self.omissions == next.omissions && self.base == next.base && self.settings == next.settings
+            && self.assets.same(&next.assets) && self.fonts.same(&next.fonts)
+            && (same_revision && self.host.same_owner(&next.host) || self.host.valid())
+            && self.compiler.as_ref().is_none_or(|prior|
+                next.compiler.as_ref().is_some_and(|active| Arc::ptr_eq(active, prior))
+                    || prior.lock().unwrap().valid())
+    }
+}
+
 /// The typed value and the observations that produced it have one lifetime.
 #[derive(Clone)]
 pub(super) struct Decoded {
@@ -308,7 +331,7 @@ impl Worker {
             let reader = crate::ask::Reader::new(open.decoded.scene.clone(), &open.base, open.sources.published.media.pins(), Some(resources));
             let _ = open.reader.set(reader);
         }
-        open.reader.get().unwrap().ask(questions, self.renderer.as_deref())
+        open.reader.get().unwrap().ask(questions, self.renderer.as_deref().map(|r| &**r))
             .map_err(crate::failure::scene)
     }
 
@@ -350,7 +373,7 @@ impl Worker {
         let _fonts = fonts.enter();
         // Expansion consumes authored inputs to produce scene data.
         let decoded_current = self.open.as_ref().is_none_or(|open| open.decoded.current());
-        let erosion = crate::terrain_erosion::ErosionDevice::new(self.renderer.as_deref(), crate::DeviceNeeds::ALL, self.loss.clone());
+        let erosion = crate::terrain_erosion::ErosionDevice::new(self.renderer.as_deref().map(|r| &**r), crate::DeviceNeeds::ALL, self.loss.clone());
         let decoded = match &self.open {
             Some(open) if open.path.as_os_str() == path.as_os_str()
                 && match (&open.decoded.file_bytes, &file_bytes) {
@@ -534,7 +557,7 @@ impl Worker {
         self.has_prefix = false;
         self.progressive_slot = None;
         if self.renderer.is_none() {
-            self.renderer = expansion_renderer.map(Arc::new);
+            self.renderer = expansion_renderer.map(SessionRenderer::new);
         }
         self.open = Some(Open { path, base, document, decoded, sources, revision, rejected_inputs: None, installed, inactive, reader: Default::default() });
         phase("publish and drop previous install");
@@ -619,7 +642,7 @@ impl Worker {
         let defaults = profile.delivery_defaults();
         let target = crate::output_device::target(&template.out)?;
         crate::output_device::admit(&scene, &template.out, target).map_err(crate::failure::scene)?;
-        let outputs = crate::png_output::Outputs::new(super::resolve_outputs(template.outputs.clone(), &scene.render.aovs));
+        let outputs = crate::png_output::Outputs::new(super::resolve_outputs(template.outputs.clone(), &scene.render.aovs)?);
         let paths = template.out.iter().map(|destination| destination.file.clone()).collect::<Vec<_>>();
         // Preparation uses the revised clip's first frame. Only a render
         // request selects a range or a still time for delivery.
@@ -629,8 +652,8 @@ impl Worker {
             target.png_depth(template.png_depth));
         let video = !picture.video_paths.is_empty();
         let initial_time = delivery.frame_request(0, video);
-        let promoted = self.candidate_device(&scene, host_current)?;
-        let renderer = promoted.as_ref().or(self.renderer.as_deref()).expect("a candidate has a device");
+        let promoted = self.candidate_device(&scene, host_current)?.map(SessionRenderer::new);
+        let renderer = promoted.as_ref().or(self.renderer.as_ref()).expect("a candidate has a device");
         let result = (|| -> Result<Prepared> {
             // A canvas: the document and GPU side a render builds before its first frame.
             if scene.is_canvas() {
@@ -688,6 +711,9 @@ impl Worker {
                 plan.options.variants = crate::pipelines::VariantCompile::Background;
                 plan.requires_pinned = false;
             }
+            if files.is_some() && template.edit.is_none() && !plan.options.provisional_shaders {
+                plan.options.renderer_arc = Some(renderer.0.clone());
+            }
             let world_look = (files.is_some() && template.edit.is_none()
                 && template.resolution.is_none_or(|size| size.iter().all(|&n| n > 0)))
                 .then(|| super::AdmittedLook::new(scene.clone(), files.map(|files| files.iter().map(|(path, _)| path.clone()).collect()),
@@ -731,16 +757,16 @@ impl Worker {
         }
         // An installation only exists together with the renderer that made it.
         if let Some(open) = &mut self.open { open.inactive = None; open.installed = None; }
-        self.renderer = Some(Arc::new(Renderer::providing_in(None, needs, self.loss.clone()).map_err(crate::failure::setup)?));
+        self.renderer = Some(SessionRenderer::new(Renderer::providing_in(None, needs, self.loss.clone()).map_err(crate::failure::setup)?));
         Ok(None)
     }
 
     /// A candidate was proven on `promoted`, the device opened beside the retained one: it becomes the
     /// retained device. The installation on the old device goes first, then the old device.
-    fn promote(&mut self, promoted: Option<Renderer>) {
+    fn promote(&mut self, promoted: Option<Arc<SessionRenderer>>) {
         let Some(promoted) = promoted else { return };
         if let Some(open) = &mut self.open { open.inactive = None; open.installed = None; }
-        self.renderer = Some(Arc::new(promoted));
+        self.renderer = Some(promoted);
     }
 
     /// Drop the device and, with it, the installation; the document and revision stay.
@@ -825,7 +851,6 @@ impl Worker {
         // a display the open scene cannot encode for: a refusal leaves the device and the installation kept.
         // A caller's rewrite runs later and may change the scene, as it may change its sources below: the
         // shot then admits the rewritten scene itself, where its errors are every rewritten scene's.
-        // An unbudgeted render breaks any stationary refinement sequence.
         let requested_budget = shot.frame_budget;
         let original_shot_for_template = requested_budget.map(|_| shot.clone());
         let mut call = shot.resolve_call()?;
@@ -850,7 +875,7 @@ impl Worker {
                 && open.sources.published.media.handles_current()
                 && open.sources.compiler_current(&open.decoded.scene)));
         let erosion = crate::terrain_erosion::ErosionDevice::new(
-            self.renderer.as_deref().filter(|_| host_current), crate::DeviceNeeds::ALL, self.loss.clone());
+            self.renderer.as_deref().map(|r| &**r).filter(|_| host_current), crate::DeviceNeeds::ALL, self.loss.clone());
         let decoded = if decoded_current {
             open.decoded.clone()
         } else {
@@ -869,56 +894,6 @@ impl Worker {
         let _compiler_scope = compiler_scope(scene);
         if !edited { crate::output_device::admit(scene, &shot.out, target).map_err(crate::failure::scene)?; }
         let delivery = (!edited).then(|| shot.validate_scene_options(super::DeliveryScene::from_scene(scene), Some(&decoded), &call)).transpose()?;
-        // Apply per-request realtime frame budget after validation (leaving template untouched).
-        let budgeted_plan = if let Some(budget) = requested_budget {
-            let defaults = call.profile.delivery_defaults();
-            let effective = defaults.resolve(&call.overrides, scene.omitted_delivery());
-            let target_resolution = shot.resolution.or(effective.resolution).unwrap_or(scene.render.resolution);
-            let target_samples = call.settings.samples.max(1);
-            let raster = call.settings.integrator.raster();
-            let path = call.settings.integrator.path();
-            let has_secondary = raster.is_some_and(|r| {
-                r.fast_gi.is_some()
-                    || matches!(r.reflections, vork_scene::Reflections::Auto | vork_scene::Reflections::Ray)
-                    || r.probes.is_some()
-            }) || (path.is_some() && target_samples > 1);
-            let has_denoise = raster.is_some_and(|r| r.denoiser.is_some())
-                || path.is_some_and(|p| p.denoiser.is_some());
-            let still_key = crate::realtime::StillKey {
-                revision: open.revision,
-                at: shot.at.as_ref().map(|t| format!("{t:?}")).unwrap_or_default(),
-                view: shot.view.as_ref().and_then(|v| serde_json::to_string(v).ok()),
-                profile: call.profile.name.clone(),
-                target_resolution,
-            };
-            let pending_before = match &open.installed {
-                Some(Installed { kept: Kept::World(world, _), .. }) => world.pending_shaders(),
-                _ => 0,
-            };
-            let plan = self.realtime.plan(&still_key, budget, target_samples, has_secondary, has_denoise, pending_before);
-            shot.realtime_overrides = plan.overrides;
-            shot.preview_scale = Some(plan.scale);
-            let override_samples = plan.samples != target_samples
-                || plan.tier != crate::realtime::RealtimeTier::Final;
-            if override_samples {
-                shot.settings.insert("samples".into(), plan.samples.into());
-                call = shot.resolve_call()?;
-            }
-            Some((budget, still_key, plan, target_samples, override_samples, pending_before))
-        } else {
-            let defaults = call.profile.delivery_defaults();
-            let effective = defaults.resolve(&call.overrides, scene.omitted_delivery());
-            let target_resolution = shot.resolution.or(effective.resolution).unwrap_or(scene.render.resolution);
-            let still_key = crate::realtime::StillKey {
-                revision: open.revision,
-                at: shot.at.as_ref().map(|t| format!("{t:?}")).unwrap_or_default(),
-                view: shot.view.as_ref().and_then(|v| serde_json::to_string(v).ok()),
-                profile: call.profile.name.clone(),
-                target_resolution,
-            };
-            self.realtime.forget_still(&still_key);
-            None
-        };
         // Discover the live closure, then bind its versions (including the media
         // handles just opened). Only the shot admits or replays this snapshot.
         let mut discovery_failed = false;
@@ -961,6 +936,52 @@ impl Worker {
         if shot.sample_window.is_some_and(|window| window.first > 0) && !(same_install && current) {
             return Err(anyhow::anyhow!("continuation inputs changed; start a new exposure").context(crate::failure::FailureKind::Usage));
         }
+        // Apply per-request realtime frame budget after validation (leaving template untouched).
+        let mut preview_inputs = None;
+        let budgeted_plan = if let Some(budget) = requested_budget {
+            let defaults = call.profile.delivery_defaults();
+            let effective = defaults.resolve(&call.overrides, scene.omitted_delivery());
+            let target_resolution = shot.resolution.or(effective.resolution).unwrap_or(scene.render.resolution);
+            let target_samples = call.settings.samples.max(1);
+            let raster = call.settings.integrator.raster();
+            let path = call.settings.integrator.path();
+            let has_secondary = raster.is_some_and(|r| {
+                r.fast_gi.is_some()
+                    || matches!(r.reflections, vork_scene::Reflections::Auto | vork_scene::Reflections::Ray)
+                    || r.probes.is_some()
+            }) || (path.is_some() && target_samples > 1);
+            let has_denoise = raster.is_some_and(|r| r.denoiser.is_some())
+                || path.is_some_and(|p| p.denoiser.is_some());
+            let preview_key = crate::realtime::PreviewKey {
+                revision: open.revision,
+                profile: call.profile.name.clone(),
+                target_resolution,
+            };
+            let pending_before = match &open.installed {
+                Some(Installed { kept: Kept::World(world, _), .. }) => world.pending_shaders(),
+                _ => 0,
+            };
+            // Render images preclude retaining the installation, but their
+            // scene and asset reads still identify the work of a preview.
+            preview_inputs = (!edited && !discovery_failed).then(|| PreviewInputs {
+                digest: decoded.digest, omissions: scene.omitted_delivery(), base: open.base.clone(),
+                assets: sources.assets.clone(), host: sources.host.clone(),
+                fonts: fonts.clone(), compiler: sources.compiler.clone(), settings: call.settings.clone(),
+            });
+            self.realtime.select(&preview_key, preview_inputs.as_ref());
+            let plan = self.realtime.plan(&preview_key, budget, target_samples, has_secondary, has_denoise);
+            shot.realtime_overrides = plan.overrides;
+            shot.preview_scale = Some(plan.scale);
+            let override_samples = plan.samples != target_samples
+                || plan.tier != crate::realtime::RealtimeTier::Final;
+            if override_samples {
+                shot.settings.insert("samples".into(), plan.samples.into());
+                call = shot.resolve_call()?;
+            }
+            Some((budget, preview_key, plan, target_samples, override_samples, pending_before))
+        } else {
+            None
+        };
         let media = sources.published.media.pins();
         fn profile_key(shot: &Shot) -> Result<vork_scene::Settings> {
             let fallback;
@@ -978,7 +999,7 @@ impl Worker {
             && let Some(Installed { kept: Kept::World(world, _), .. }) = &open.installed
             && world.medium_certified_times.is_some()
         {
-            shot.validate_retained_medium(world, scene, delivery, &call, target)?;
+            shot.validate_retained_exposures(world, scene, delivery, &call, target)?;
         }
         let camera = &call.overrides.camera;
         let camera_validated = !edited && camera.is_some();
@@ -1051,7 +1072,7 @@ impl Worker {
                 || renderer.as_ref().is_some_and(|r| r.provides(crate::DeviceNeeds::ALL))))
             .then(|| renderer.clone())
             .flatten();
-        let retained = renderer.or_else(|| expansion_renderer.map(Arc::new))
+        let retained = renderer.or_else(|| expansion_renderer.map(SessionRenderer::new))
             .map(|renderer| RetainedState { renderer, installed, canvas, progressive_slot });
         // Only options that rendered become the identity the next open prepares
         // under: refused options would make every later open fail on them.
@@ -1102,7 +1123,7 @@ impl Worker {
         }
         let shaders_pending_after = rendered._scene.as_ref().map_or(0, |scene| scene.pending_shaders());
         if report["interrupted"] != true
-            && let Some((budget, still_key, plan, target_samples, override_samples, pending_before)) = budgeted_plan
+            && let Some((budget, preview_key, plan, target_samples, override_samples, pending_before)) = budgeted_plan
         {
             let frame_ms = report["loop_wall_ms"]
                 .as_f64()
@@ -1120,9 +1141,13 @@ impl Worker {
             };
             let mut effective_plan = plan;
             effective_plan.samples = executed_samples;
+            if let Some(inputs) = &mut preview_inputs {
+                inputs.compiler = rendered._scene.as_ref().and_then(|world| world.compiler_inputs.clone())
+                    .or_else(|| compiler.clone());
+            }
             let calibrate = report["install_reused"] == true;
             let budget_report = self.realtime.observe(
-                still_key,
+                preview_key,
                 budget,
                 &effective_plan,
                 rendered._scene.as_ref().map(|world| world.render()),
@@ -1199,6 +1224,10 @@ impl Worker {
             }
             if open.reader.get().is_some() && !(same_content && sources.same_query_inputs(&open.sources)) {
                 open.reader.take();
+            }
+            if let Some(mut inputs) = preview_inputs && report["interrupted"] != true {
+                inputs.host = sources.host.clone();
+                self.realtime.published(inputs);
             }
             open.decoded = decoded;
             open.sources = sources;
@@ -1371,6 +1400,7 @@ enum ProgramChange {
 }
 
 struct BindingWrite {
+    packed: Option<vork_scene::v2::Table<vork_scene::v2::Input>>,
     name: String,
     offset: usize,
     edit: crate::materials::BindingEdit,
@@ -1892,7 +1922,7 @@ impl InstalledScene {
             && installed.fibre.is_none();
         let mut bindings = Vec::new();
         let changed: Vec<_> = next.materials.iter().filter_map(|(name, material)|
-            before.materials.get(name).filter(|old| old.inputs != material.inputs).map(|_| name.as_str())).collect();
+            before.materials.get(name).filter(|old| old.inputs != material.inputs || old.graph != material.graph).map(|_| name.as_str())).collect();
         // Compute reads buffers, bound program inputs, clock, and sampled or queried
         // geometry. Only static light color and energy are outside all of these.
         let simulation = before.simulation.is_some();
@@ -1940,17 +1970,37 @@ impl InstalledScene {
         // proof read, or mesh emission inside a glass shell can change a proof.
         let mut enclosure = false;
         for (id, fields) in &nodes {
-            if let NodeKind::Light { shape, energy, color, .. } = &installed.nodes[*id].node.kind {
-                enclosure |= crate::mesh_obstruction::powered(shape, *energy, *color)
-                    != crate::mesh_obstruction::powered(shape, serde_json::from_value(fields["energy"].clone())?,
-                        serde_json::from_value(fields["color"].clone())?);
+            // Excluded lights have no evaluated record or enclosure proof.
+            if installed.light_plan.nodes.binary_search(id).is_err() { continue; }
+            let node = &installed.nodes[*id].node;
+            if let NodeKind::Light { shape, energy, color, temperature, .. } = &node.kind {
+                let next_energy = serde_json::from_value(fields["energy"].clone())?;
+                let next_color = serde_json::from_value(fields["color"].clone())?;
+                let power = |energy, color| installed.light_plan.evaluated_power(*id, &node.name, shape, energy, color, *temperature);
+                enclosure |= (power(*energy, *color)? == [0.; 3]) != (power(next_energy, next_color)? == [0.; 3]);
             }
         }
         let mut optics = Vec::new();
         if !changed.is_empty() {
+            // Compare the bindings the installer would create, including
+            // transitions between a native record and a graph callable.
+            let mut normalized;
+            let next = if changed.iter().any(|name| next.materials[*name].graph.is_some()) {
+                normalized = next.clone();
+                crate::pack_surface_graphs(&mut normalized)?;
+                &normalized
+            } else { next };
             for name in changed {
                 let material = &next.materials[name];
-                let old = &before.materials[name];
+                let old = if before.materials[name].graph.is_some() {
+                    let Some(old) = installed.scene.materials.get(name) else {
+                        return Ok(ValueEdit::Reinstall("graph material is absent from the installed world"));
+                    };
+                    if old.program != material.program {
+                        return Ok(ValueEdit::Reinstall("graph material representation changed"));
+                    }
+                    old
+                } else { &before.materials[name] };
                 if old.program == "std/camera" && material.program == old.program {
                     if !camera_updates || installed.edit_animated_inputs.contains_key(name) || old.inputs.keys().chain(material.inputs.keys())
                         .any(|k| old.inputs.get(k) != material.inputs.get(k) && !super::view::IN_PLACE_OPTICS.contains(&k.as_str())) {
@@ -2002,8 +2052,10 @@ impl InstalledScene {
                     };
                     cached_surface_write(installed, *record, *offset, program.constant_surface(&crate::programs::abi(), &edit.words))
                 });
-                bindings.push(BindingWrite { name: name.to_owned(), offset: *offset, edit, surface });
-                enclosure |= installed.sealed_materials.contains(record)
+                let packed = (before.materials[name].graph.is_some() && material.graph.is_none())
+                    .then(|| material.inputs.clone());
+                bindings.push(BindingWrite { packed, name: name.to_owned(), offset: *offset, edit, surface });
+                enclosure |= old.graph != material.graph || installed.sealed_materials.contains(record)
                     || ["emission_luminance", "emission_color"].iter().any(|field| old.inputs.get(*field) != material.inputs.get(*field));
             }
         }
@@ -2201,7 +2253,7 @@ impl InstalledScene {
             }
             installed.scene.programs.insert(edit.program_name.clone(), next.programs[&edit.program_name].clone());
         }
-        for BindingWrite { name, offset, edit, surface } in updates.bindings {
+        for BindingWrite { packed, name, offset, edit, surface } in updates.bindings {
             if let Some(write) = surface { write.publish(installed, uploads, &name); }
             installed.material_table.write_words(uploads, offset, &edit.words);
             if let Some(facts) = edit.program_facts {
@@ -2215,7 +2267,13 @@ impl InstalledScene {
                 }
                 *previous = facts;
             }
-            installed.scene.materials.get_mut(&name).expect("installed material").inputs = next.materials[&name].inputs.clone();
+            let stored = installed.scene.materials.get_mut(&name).expect("installed material");
+            if let Some(inputs) = packed {
+                stored.inputs = inputs;
+            } else {
+                stored.inputs.clone_from(&next.materials[&name].inputs);
+                stored.graph.clone_from(&next.materials[&name].graph);
+            }
         }
         if let Some(motion) = updates.motion {
             installed.transients.submit.lock().unwrap().invalidate_captures();
@@ -2318,7 +2376,7 @@ pub(crate) fn retain_authored_bindings(installed: &mut InstalledScene, authored:
     let bindings = &mut installed.editable_bindings;
     if bindings.is_empty() { return Ok(()); }
     bindings.retain(|name, _| !installed.edit_animated_inputs.contains_key(name) && authored.materials.get(name)
-        .zip(installed.scene.materials.get(name)).is_some_and(|(old, stored)| old.inputs == stored.inputs));
+        .zip(installed.scene.materials.get(name)).is_some_and(|(old, stored)| old.inputs == stored.inputs && old.graph == stored.graph));
     // A session view is the last root node; the authored nodes precede it.
     let installed_nodes = &installed.scene.nodes[..installed.scene.nodes.len() - usize::from(installed.session_view.is_some())];
     if !visit(&authored.nodes, installed_nodes, &mut |name| { bindings.remove(name); }) {
@@ -2365,6 +2423,10 @@ fn changes_with_bindings(before_scene: &Scene, after_scene: &Scene, cameras: &[b
     let mut before = serde_json::to_value(before_scene)?;
     let mut after = serde_json::to_value(after_scene)?;
     for &name in bindings {
+        if before_scene.materials[name].graph.is_some() && after_scene.materials[name].graph.is_some() {
+            before["materials"][name]["graph"] = serde_json::Value::Null;
+            after["materials"][name]["graph"] = serde_json::Value::Null;
+        }
         before["materials"][name]["inputs"] = serde_json::Value::Null;
         after["materials"][name]["inputs"] = serde_json::Value::Null;
     }
@@ -2691,7 +2753,7 @@ mod tests {
         Ok(())
     }
 
-    fn photon_worker(dir: &tempfile::TempDir, reuse_first_map: bool) -> Result<(Worker, Arc<crate::Renderer>)> {
+    fn photon_worker(dir: &tempfile::TempDir, reuse_first_map: bool) -> Result<(Worker, Arc<SessionRenderer>)> {
         let mut worker = Worker::new();
         worker.open(Source::Document { base: dir.path(), document: json!({
             "version": 2, "render": {"resolution": [64, 48]},
@@ -2711,7 +2773,7 @@ mod tests {
         renderer.test_path_launches = Some(std::sync::Mutex::new(crate::graph::TestPathLaunches {
             max_rays: 8192, split_film: true, reuse_first_map, ..Default::default()
         }));
-        let renderer = Arc::new(renderer);
+        let renderer = SessionRenderer::new(renderer);
         worker.renderer = Some(renderer.clone());
         Ok((worker, renderer))
     }
@@ -3000,6 +3062,31 @@ mod tests {
     }
 
     #[test]
+    fn frame_budget_rechecks_the_prior_compiler_receipt_on_return() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let module = dir.path().join("indirect.slang");
+        let original = b"public float value() { return 1.; }";
+        std::fs::write(&module, original)?;
+        let capture = crate::programs::session_inputs::Capture::default();
+        capture.lock().unwrap().record_source(&module, original)?;
+        let fonts = FontInputs::default();
+        let inputs = |compiler| -> Result<PreviewInputs> {
+            Ok(PreviewInputs {
+                digest: blake3::hash(b"unchanged"), omissions: Default::default(),
+                base: dir.path().into(), assets: Default::default(), host: Default::default(),
+                fonts: fonts.clone(), compiler,
+                settings: vork_scene::Profile::load("std/previs")?.resolve(&Default::default())?,
+            })
+        };
+        let prior = inputs(Some(capture))?;
+        let reopened = inputs(Some(Default::default()))?;
+        assert!(prior.matches(&reopened, false));
+        std::fs::write(module, "public float value() { return 2.; }")?;
+        assert!(!prior.matches(&reopened, false));
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires Vulkan and pinned Slang"]
     fn frame_budget_delivers_narrow_frames_and_preserves_custom_lens_aspect() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -3042,7 +3129,7 @@ mod tests {
             }
             worker.open(Source::Document { base: dir.path(), document })?;
             let mut cached = None;
-            for (t, size) in [(0.,target), (0.1,target), (0.2,expected), (0.25,expected), (0.25,target)] {
+            for (t, size) in [(0.,target), (0.1,target), (0.2,expected), (0.25,expected), (0.25,expected)] {
                 let pixels = Arc::new(std::sync::OnceLock::new());
                 let (report, _) = worker.render(Shot {
                     outputs: vec![super::super::Output::Color],
@@ -3066,21 +3153,38 @@ mod tests {
                     cached = Some(scene.clone());
                 }
             }
+            let rest = Arc::new(std::sync::OnceLock::new());
+            let (report, _) = worker.render(Shot {
+                outputs: vec![super::super::Output::Color],
+                reply_pixels: Some(rest.clone()),
+                no_write: true,
+                at: Some(vork_time::Clock::binary(0.25)),
+                profile: Some(vork_scene::Profile::load("std/final")?),
+                ..Default::default()
+            })?;
+            assert!(report["frame_budget"].is_null());
+            assert_eq!(rest.get().unwrap().len(), target[0] * target[1] * 4);
             // The locked rung must be applied to the edited film.
             if custom { continue; }
-            for size in [[16,48], [32,96]] {
+            for preview in [true, true, false] {
+                let pixels = Arc::new(std::sync::OnceLock::new());
                 let (report, _) = worker.render(Shot {
                     edit: Some(|scene| { scene.render_mut().resolution = [32,96]; Ok(()) }),
                     outputs: vec![super::super::Output::Color],
-                    reply_pixels: Some(Default::default()),
+                    reply_pixels: Some(pixels.clone()),
                     no_write: true,
                     at: Some(vork_time::Clock::binary(0.3)),
                     profile: Some(vork_scene::Profile::load("std/final")?),
-                    frame_budget: Some(crate::realtime::FrameBudget { target_ms: 0.001, min_scale: Some(0.5) }),
+                    frame_budget: preview.then_some(crate::realtime::FrameBudget { target_ms: 0.001, min_scale: Some(0.5) }),
                     ..Default::default()
                 })?;
-                assert_eq!(report["frame_budget"]["target_resolution"], json!([32,96]));
-                assert_eq!(report["frame_budget"]["resolution"], json!(size));
+                if preview {
+                    assert_eq!(report["frame_budget"]["target_resolution"], json!([32,96]));
+                    assert_eq!(report["frame_budget"]["resolution"], json!([16,48]));
+                    assert_eq!(pixels.get().unwrap().len(), 16 * 48 * 4);
+                } else {
+                    assert_eq!(pixels.get().unwrap().len(), 32 * 96 * 4);
+                }
             }
         }
         Ok(())
@@ -3126,6 +3230,38 @@ mod tests {
                 // Rows 8 and 24 straddle the midpoint even with pixel filtering.
                 assert!(bytes[4*(8*16+8)] < 16 && bytes[4*(24*16+8)] > 128);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn frame_budget_reopens_only_unchanged_documents_at_the_learned_scale() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut worker = Worker::new();
+        let a = json!({
+            "version": 2, "render": {"resolution": [96, 96], "camera": "cam"},
+            "nodes": [{"type":"camera","name":"cam","translation":[0,0,4]},
+                {"type":"mesh","geometry":{"std":"sphere","radius":1},"materials":["screen"]}],
+            "images":{"feed":{"render":{"camera":"cam","root":"cam","resolution":[64,64]}}},
+            "materials":{"screen":{"inputs":{"emission_color":{"image":"feed"},"emission_luminance":1}}}
+        });
+        let b = json!({"version":2, "render":{"resolution":[96,96]}, "nodes":[{"type":"camera"}]});
+        let mut edited = a.clone();
+        edited["images"]["feed"]["render"]["resolution"] = json!([32,32]);
+        for (document, size) in [(&a,96), (&b,96), (&a,48), (&b,48), (&edited,96)] {
+            worker.open(Source::Document { base: dir.path(), document: document.clone() })?;
+            let pixels = Arc::new(std::sync::OnceLock::new());
+            let (report, _) = worker.render(Shot {
+                outputs: vec![super::super::Output::Color],
+                reply_pixels: Some(pixels.clone()),
+                no_write: true,
+                profile: Some(vork_scene::Profile::load("std/previs")?),
+                frame_budget: Some(crate::realtime::FrameBudget { target_ms: 0.001, min_scale: Some(0.5) }),
+                ..Default::default()
+            })?;
+            assert_eq!(report["frame_budget"]["resolution"], json!([size,size]));
+            assert_eq!(pixels.get().unwrap().len(), size * size * 4);
         }
         Ok(())
     }
@@ -3180,6 +3316,12 @@ mod tests {
         assert_eq!(m0["frame_budget"]["tier"], "direct");
         assert_eq!(m0["frame_budget"]["refined"], false);
 
+        // Entering a resolution can build the denoiser workspace. Allow one
+        // more moving frame to supply a timing observation at that resolution.
+        let (calibration, _) = render_budgeted(&mut worker, 0.05)?;
+        assert_eq!(calibration["install_reused"], true);
+        assert_eq!(calibration["frame_budget"]["tier"], "direct");
+
         let (m1, p1) = render_budgeted(&mut worker, 0.1)?;
         assert_eq!(m1["install_reused"], true);
         assert_eq!(m1["frame_budget"]["tier"], "direct");
@@ -3192,23 +3334,23 @@ mod tests {
         assert_eq!(m2["install_reused"], true);
         assert_eq!(p2.len(), locked_len, "moving frames must hold one size through a movement");
 
-        // Stop on t=0.2 and repeat budgeted render until refined == true.
-        let final_bytes;
-        let mut steps = 0;
-        loop {
-            steps += 1;
-            assert!(steps <= 6, "refinement must converge within a few steps");
-            let (step_report, step_bytes) = render_budgeted(&mut worker, 0.2)?;
-            assert_eq!(step_report["install_reused"], true, "refinement must never reinstall scene");
-            if step_report["frame_budget"]["refined"] == true {
-                assert_eq!(step_report["frame_budget"]["tier"], "final");
-                assert_eq!(step_report["frame_budget"]["scale"].as_f64().unwrap(), 1.0);
-                final_bytes = step_bytes;
-                break;
-            }
+        for at in [0.2, 0.2, 0.1, 0.1, 0.2, 0.1] {
+            let (report, bytes) = render_budgeted(&mut worker, at)?;
+            assert_eq!(report["frame_budget"]["tier"], "direct");
+            assert_eq!(bytes.len(), locked_len);
         }
-        assert_eq!(final_bytes.len(), ref_bytes.len());
-        assert_eq!(final_bytes, ref_bytes, "refined final still must match unbudgeted std/final picture");
+        let rest_pixels = Arc::new(std::sync::OnceLock::new());
+        let (rest_report, _) = worker.render(Shot {
+            outputs: vec![super::super::Output::Color],
+            reply_pixels: Some(rest_pixels.clone()),
+            no_write: true,
+            at: Some(vork_time::Clock::binary(0.2)),
+            profile: Some(vork_scene::Profile::load("std/final")?),
+            ..Default::default()
+        })?;
+        assert_eq!(rest_report["install_reused"], true);
+        assert_eq!(rest_pixels.get().unwrap(), &ref_bytes);
+        assert_eq!(render_budgeted(&mut worker, 0.2)?.1.len(), locked_len);
         Ok(())
     }
 
@@ -3265,7 +3407,7 @@ mod tests {
         };
 
         // Phase 1: tight budget -> first move is Final tier, 1.0x scale, 1 sample;
-        // second move downscales while keeping target_samples == 8; stationary refines to 8.
+        // subsequent moves and repeats retain target_samples == 8 while downscaled.
         let tight = crate::realtime::FrameBudget { target_ms: 0.01, min_scale: Some(0.25) };
         let (m0, p0) = render_budgeted(&mut worker, 0.0, tight)?;
         assert_eq!(m0["install_reused"], true);
@@ -3288,20 +3430,23 @@ mod tests {
         assert_eq!(m1["frame_budget"]["refined"], false);
         assert!(p1.len() < ref_bytes.len());
 
-        // Stop on pose B: refines directly to 1.0x, 8 samples, matching the unbudgeted reference.
-        let (s1, s1_bytes) = render_budgeted(&mut worker, 0.25, tight)?;
-        assert_eq!(s1["install_reused"], true);
-        assert_eq!(s1["render_settings"]["samples"], 8);
-        assert_eq!(s1["frame_budget"]["tier"], "final");
-        assert_eq!(s1["frame_budget"]["scale"].as_f64().unwrap(), 1.0);
-        assert_eq!(s1["frame_budget"]["samples"], 8);
-        assert_eq!(s1["frame_budget"]["target_samples"], 8);
-        assert_eq!(s1["frame_budget"]["refined"], true);
-        assert_eq!(s1_bytes, ref_bytes, "refined final still must match unbudgeted 8-sample direct picture");
+        // Return to pose A, then B, before explicitly settling on B.
+        for x in [0.0, 0.25] {
+            let (report, pixels) = render_budgeted(&mut worker, x, tight)?;
+            assert_eq!(report["frame_budget"]["refined"], false);
+            assert_eq!(pixels.len(), p1.len());
+        }
+        let rest = Arc::new(std::sync::OnceLock::new());
+        worker.render(Shot {
+            outputs: vec![super::super::Output::Color], reply_pixels: Some(rest.clone()),
+            no_write: true, view: Some(pose(0.25)?), profile: Some(direct_profile.clone()),
+            ..Default::default()
+        })?;
+        assert_eq!(rest.get().unwrap(), &ref_bytes);
+        let (repeat, bytes) = render_budgeted(&mut worker, 0.25, tight)?;
+        assert_eq!(repeat["render_settings"]["samples"], 1);
+        assert_eq!(bytes.len(), p1.len());
 
-        // Phase 2: generous budget -> stays at 1.0x and enables samples_fast (2 samples while moving),
-        // still preserving target_samples == 8 and refining to 8 when stationary.
-        // A pose already refined above is stationary in the retained per-view history.
         let generous = crate::realtime::FrameBudget { target_ms: 60_000.0, min_scale: Some(0.25) };
         let (g0, _) = render_budgeted(&mut worker, -0.25, generous)?;
         assert_eq!(g0["install_reused"], true);
@@ -3321,21 +3466,8 @@ mod tests {
         assert_eq!(g1["frame_budget"]["target_samples"], 8);
         assert_eq!(g1["frame_budget"]["refined"], false);
 
-        let (g_still, g_bytes) = render_budgeted(&mut worker, 0.5, generous)?;
-        assert_eq!(g_still["install_reused"], true);
-        assert_eq!(g_still["render_settings"]["samples"], 8);
-        assert_eq!(g_still["frame_budget"]["tier"], "final");
-        assert_eq!(g_still["frame_budget"]["scale"].as_f64().unwrap(), 1.0);
-        assert_eq!(g_still["frame_budget"]["samples"], 8);
-        assert_eq!(g_still["frame_budget"]["target_samples"], 8);
-        assert_eq!(g_still["frame_budget"]["refined"], true);
-        let full = Arc::new(std::sync::OnceLock::new());
-        worker.render(Shot {
-            outputs: vec![super::super::Output::Color], reply_pixels: Some(full.clone()),
-            no_write: true, view: Some(pose(0.5)?), profile: Some(direct_profile),
-            ..Default::default()
-        })?;
-        assert_eq!(&g_bytes, full.get().unwrap(), "refined final still after 2-sample move must match unbudgeted reference");
+        let (repeat, _) = render_budgeted(&mut worker, 0.5, generous)?;
+        assert_eq!(repeat["render_settings"]["samples"], 2);
         Ok(())
     }
 
@@ -3527,6 +3659,24 @@ mod tests {
         let reopened = worker.open.as_ref().unwrap().decoded.digest;
         assert_ne!(reopened, initial);
         assert_eq!(reopened, fresh()?, "the reopened boolean must be the fresh one, not the kept expansion");
+        Ok(())
+    }
+
+    #[test]
+    fn graph_profile_is_selected_after_open_for_each_picture() -> Result<()> {
+        let mut worker = Worker::new();
+        worker.open(Source::Document { base: Path::new("."), document: json!({
+            "version":2, "nodes":[{"type":"camera"}],
+            "materials":{"paint":{"graph":{"surface":{"op":"open_pbr_surface"}}}}
+        }) })?;
+        let open = worker.open.as_ref().unwrap();
+        for name in ["std/final", "std/path", "std/previs", "std/path"] {
+            let profile = vork_scene::Profile::load(name)?;
+            let settings = profile.resolve(&Default::default())?;
+            super::super::admit_picture(open.decoded.scene.clone(), &open.path,
+                &profile, settings, &Default::default(), None, None, true, true, true,
+                crate::InputIdentity::Reuse, &open.sources.published.media)?;
+        }
         Ok(())
     }
 
@@ -5104,7 +5254,9 @@ mod tests {
         worker.render(shot.clone())?;
         let kept = linear_pixels(&base.join("kept-000000.exr"))?;
         assert_ne!(before, kept, "the edited diffuse tint must be visible");
+        let device = Arc::downgrade(&worker.renderer.as_ref().unwrap().0);
         drop(worker);
+        assert!(device.upgrade().is_none(), "compiler retained the renderer after session shutdown");
         shot.out = vec![base.join("fresh-%06d.exr").into()];
         shot.render()?;
         assert_eq!(kept, linear_pixels(&base.join("fresh-000000.exr"))?);
@@ -5849,27 +6001,15 @@ mod tests {
         };
         assert!(deferred >= 1, "expected provisional background compile, got deferred={deferred}, report={first_report}");
 
-        // Poll stationary renders until background shaders finish and refinement converges.
+        // Render the full-quality still after the provisional frame.
         let refined_png = base.join("refined.png");
-        let mut refined = false;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
-        while std::time::Instant::now() < deadline {
-            let (report, _) = worker.render(Shot {
-                out: vec![refined_png.clone().into()],
-                profile: Some(final_profile.clone()),
-                settings: serde_json::from_value(json!({"samples": 2, "denoise": false}))?,
-                frame_budget: budget,
-                ..Default::default()
-            })?;
-            assert_eq!(report["install_reused"], true, "refinement must reuse install: {report}");
-            if report["frame_budget"]["refined"] == true {
-                assert_eq!(report["frame_budget"]["shaders_pending"], 0);
-                refined = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        assert!(refined, "stationary refinement did not converge after background shader compile");
+        let (report, _) = worker.render(Shot {
+            out: vec![refined_png.clone().into()],
+            profile: Some(final_profile.clone()),
+            settings: serde_json::from_value(json!({"samples": 2, "denoise": false}))?,
+            ..Default::default()
+        })?;
+        assert_eq!(report["install_reused"], true);
 
         // Compare refined frame against an unbudgeted std/final render of the exact same scene.
         let reference_png = base.join("reference.png");
@@ -6053,6 +6193,49 @@ mod tests {
 
     #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn exr_vector_uses_adjacent_scene_frames_when_scrubbing() -> Result<()> {
+        use super::super::Output;
+        let dir = tempfile::tempdir()?;
+        let mut worker = Worker::new();
+        worker.open(Source::Document { base: dir.path(), document: json!({
+            "version":2,"render":{"resolution":[64,64],"fps":4,"duration":1},
+            "nodes":[{"type":"camera","name":"first","translation":[0,0,8],"material":{"program":"std/camera",
+                "inputs":{"projection":"ortho","ortho_scale":8}}},
+                {"type":"camera","name":"second","translation":[0.5,0,8],"material":{"program":"std/camera",
+                    "inputs":{"projection":"ortho","ortho_scale":8}}},
+                {"type":"mesh","name":"ball","geometry":{"std":"sphere","radius":2}}],
+            "animation":[{"tracks":[{"path":["render","camera"],"interpolation":"STEP","keys":[[0,"first"],[0.125,"second"]]},
+                {"path":["nodes","ball","translation"],"interpolation":"LINEAR",
+                "keys":[[0,[-1,-0.5,0]],[0.25,[0,0,0]],[0.5,[0.25,0.75,0]]]}]}]
+        }) })?;
+        // Motion resets across the cut at 0.125 even when scrubbing back.
+        // Vector still projects the two adjacent scene frames.
+        for (i, (time, motion)) in [(0.25,[0.,0.]), (0.25,[0.,0.]), (0.5,[2.,-6.]), (0.25,[0.,0.])].into_iter().enumerate() {
+            let pattern = dir.path().join(format!("frame{i}-%06d.exr"));
+            worker.render(Shot { at: Some(vork_time::Clock::binary(time)), out: vec![pattern.into()],
+                profile: Some(vork_scene::Profile::load("std/path")?),
+                settings: serde_json::from_value(json!({"samples":1,"denoise":false}))?,
+                outputs: vec![Output::Motion, Output::Vector], ..Default::default() })?;
+            let frame = (time * 4.) as usize;
+            let file = dir.path().join(format!("frame{i}-{frame:06}.exr"));
+            let image = exr::prelude::read_all_flat_layers_from_file(file)?;
+            let channels = &image.layer_data[0].channel_data.list;
+            let centre = |name: &str| channels.iter().find(|c| c.name.to_string() == name)
+                .unwrap().sample_data.values_as_f32().nth(32 * 64 + 32).unwrap();
+            for (name, expected) in ["motion.X","motion.Y"].into_iter().zip(motion) {
+                assert!((centre(name)-expected).abs()<0.02, "request {i}, {name}");
+            }
+            if time == 0.25 {
+                for (name, expected) in ["Vector.X","Vector.Y","Vector.Z","Vector.W"].into_iter().zip([-4.,-4.,-2.,-6.]) {
+                    assert!((centre(name)-expected).abs()<0.02, "request {i}, {name}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
     fn frame_budget_provisional_fallback_preserves_blended_surfaces_and_tinted_shadows() -> Result<()> {
         crate::test_renderer()?;
         let final_profile = vork_scene::Profile::load("std/final")?;
@@ -6074,24 +6257,13 @@ mod tests {
                 _ => 0,
             };
             let refined_png = base.join("refined.png");
-            let mut refined = false;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
-            while std::time::Instant::now() < deadline {
-                let (report, _) = worker.render(Shot {
-                    out: vec![refined_png.clone().into()],
-                    profile: Some(final_profile.clone()),
-                    settings: serde_json::from_value(json!({"samples": 2, "denoise": false}))?,
-                    frame_budget: budget,
-                    ..Default::default()
-                })?;
-                if report["frame_budget"]["refined"] == true {
-                    assert_eq!(report["frame_budget"]["shaders_pending"], 0);
-                    refined = true;
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            assert!(refined, "stationary refinement did not converge");
+            let (report, _) = worker.render(Shot {
+                out: vec![refined_png.clone().into()],
+                profile: Some(final_profile.clone()),
+                settings: serde_json::from_value(json!({"samples": 2, "denoise": false}))?,
+                ..Default::default()
+            })?;
+            assert_eq!(report["install_reused"], true);
             let reference_png = base.join("reference.png");
             let _ = worker.render(Shot {
                 out: vec![reference_png.clone().into()],
@@ -6318,27 +6490,15 @@ mod tests {
         };
         assert!(deferred >= 1, "expected provisional std/path background compile, got deferred={deferred}, report={first_report}");
 
-        // Poll stationary renders until background path compile finishes and refines.
+        // Render the full-quality still after the provisional frame.
         let refined_png = base.join("path_refined.png");
-        let mut refined = false;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        while std::time::Instant::now() < deadline {
-            let (report, _) = worker.render(Shot {
-                out: vec![refined_png.clone().into()],
-                profile: Some(path_profile.clone()),
-                settings: serde_json::from_value(json!({"samples": 4, "denoise": false}))?,
-                frame_budget: budget,
-                ..Default::default()
-            })?;
-            assert_eq!(report["install_reused"], true, "path refinement must reuse install: {report}");
-            if report["frame_budget"]["refined"] == true {
-                assert_eq!(report["frame_budget"]["shaders_pending"], 0);
-                refined = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        assert!(refined, "std/path stationary refinement did not converge after background compile");
+        let (report, _) = worker.render(Shot {
+            out: vec![refined_png.clone().into()],
+            profile: Some(path_profile.clone()),
+            settings: serde_json::from_value(json!({"samples": 4, "denoise": false}))?,
+            ..Default::default()
+        })?;
+        assert_eq!(report["install_reused"], true);
 
         let reference_png = base.join("path_reference.png");
         let (ref_report, _) = worker.render(Shot {
